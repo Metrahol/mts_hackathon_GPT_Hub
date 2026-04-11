@@ -51,6 +51,7 @@ class Pipe:
         VISION_MODEL: str = "cotype-pro-vl-32b"
         REASONING_MODEL: str = "deepseek-r1-distill-qwen-32b"
         IMAGE_GEN_MODEL: str = "qwen-image-lightning"
+        AUDIO_MODEL: str = "whisper-turbo-local"
 
     def __init__(self):
         self.valves = self.Valves()
@@ -119,6 +120,38 @@ class Pipe:
                 os.unlink(tmp.name)
             except:
                 pass
+            return None
+
+    async def _transcribe_audio(self, file_path: str, model: str) -> Optional[str]:
+        """Отправляет аудиофайл в MWS API для перевода голоса в текст."""
+        import httpx
+        from src.config import get_settings
+        
+        settings = get_settings()
+        base_url = settings.mws_base_url.rstrip("/")
+        headers = {
+            "Authorization": f"Bearer {settings.mws_api_key}"
+            # Content-Type не указываем, httpx сам установит multipart/form-data
+        }
+        
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                with open(file_path, "rb") as f:
+                    # Имя файла, объект файла, MIME-тип (указываем универсальный mpeg)
+                    files = {"file": (os.path.basename(file_path), f, "audio/mpeg")}
+                    data = {"model": model}
+                    
+                    resp = await client.post(
+                        f"{base_url}/audio/transcriptions",
+                        headers=headers,
+                        data=data,
+                        files=files
+                    )
+                    resp.raise_for_status()
+                    result = resp.json()
+                    return result.get("text", "")
+        except Exception as e:
+            print(f"[Pipeline ASR] Ошибка транскрибации: {e}")
             return None
 
     async def pipe(
@@ -212,16 +245,35 @@ class Pipe:
                             if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
                                 content_blocks.append(item)
 
-                    # ДОБАВЛЯЕМ ЗАГРУЖЕННЫЕ ФАЙЛЫ-ИЗОБРАЖЕНИЯ (СОХРАНЯЯ ИХ MIME-ТИП)
+                    # ДОБАВЛЯЕМ ЗАГРУЖЕННЫЕ ФАЙЛЫ (Изображения и Аудио)
                     for f in files_list:
-                        if f.get("mime", "").startswith("image/"):
-                            async with aiofiles.open(f["path"], "rb") as fp:
+                        f_path = f.get("path")
+                        if not f_path:
+                            continue
+                            
+                        f_mime = f.get("mime") or f.get("content_type") or ""
+                        f_name = f.get("name") or f.get("filename") or "file"
+
+                        # Обработка изображений
+                        if f_mime.startswith("image/"):
+                            async with aiofiles.open(f_path, "rb") as fp:
                                 file_bytes = await fp.read()
                             b64 = base64.b64encode(file_bytes).decode()
                             content_blocks.append({
                                 "type": "image_url",
-                                "image_url": {"url": f"data:{f['mime']};base64,{b64}"}
+                                "image_url": {"url": f"data:{f_mime};base64,{b64}"}
                             })
+
+                        # Обработка аудио
+                        elif f_mime.startswith("audio/") or f_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
+                            yield f"🎧 *Слушаю и расшифровываю '{f_name}'...*\n\n"
+                            transcript = await self._transcribe_audio(f_path, self.valves.AUDIO_MODEL)
+                            
+                            if transcript:
+                                text_injection = f"\n\n[ТРАНСКРИПЦИЯ АУДИОФАЙЛА '{f_name}']:\n{transcript}\n"
+                                content_blocks.append({"type": "text", "text": text_injection})
+                            else:
+                                content_blocks.append({"type": "text", "text": f"\n\n[ОШИБКА: Не удалось распознать аудиофайл '{f_name}']\n"})
 
                     if len(content_blocks) == 1 and content_blocks[0]["type"] == "text":
                         conversation.append(Message(role=Role.USER, content=text_content))
