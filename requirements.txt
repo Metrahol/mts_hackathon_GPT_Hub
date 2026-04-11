@@ -1,0 +1,36 @@
+# ============================================================
+# Intelligent AI Workspace — Dependencies
+# Install: pip install -r requirements.txt
+# ============================================================
+
+# --- Core Async HTTP ---
+httpx[http2]>=0.27.0
+anyio>=4.3.0
+
+# --- Pydantic (data validation & settings) ---
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+
+# --- Logging ---
+loguru>=0.7.2
+
+# --- Vector Store ---
+chromadb>=0.5.0
+
+# --- NLP / Tokenization ---
+tiktoken>=0.7.0
+
+# --- Web Scraping & Search ---
+beautifulsoup4>=4.12.3
+lxml>=5.2.1
+
+# --- Environment ---
+python-dotenv>=1.0.1
+
+# --- Testing ---
+pytest>=8.2.0
+pytest-asyncio>=0.23.7
+respx>=0.21.1     # HTTP mocking for HTTPX
+
+# --- Optional: OpenWebUI integration ---
+# openwebui>=0.3.0  # uncomment when deploying as a Pipeline

@@ -1,0 +1,251 @@
+"""
+src/pipeline_router.py
+─────────────────────────────────────────────────────────────
+Адаптер Pipe для интеграции с OpenWebUI.
+
+Особенности:
+- Полная поддержка истории диалога (без потери контекста).
+- Стриминг через асинхронные генераторы.
+- Идеальная работа с изображениями (сохраняет оригинальные форматы JPEG/PNG/WEBP).
+- Сохраняет текст документов (RAG) без удаления тегов.
+"""
+
+import asyncio
+import base64
+import mimetypes
+import os
+import tempfile
+from typing import Any, List, Optional, AsyncIterator
+
+import aiofiles
+import aiohttp
+from pydantic import BaseModel
+import sys
+
+def _find_project_root() -> str:
+    candidates = []
+    try:
+        candidates.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    except NameError:
+        pass
+    candidates.append(os.getcwd())
+    for c in candidates:
+        if os.path.isdir(os.path.join(c, "src")):
+            return c
+    return candidates[0] if candidates else os.getcwd()
+
+_PROJECT_ROOT = _find_project_root()
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+
+class Pipe:
+    """
+    Класс Pipe для OpenWebUI.
+    Оборачивает WorkspaceOrchestrator и обеспечивает совместимость с API OpenWebUI.
+    """
+
+    class Valves(BaseModel):
+        CHAT_MODEL: str = "mws-gpt-alpha"
+        VISION_MODEL: str = "cotype-pro-vl-32b"
+        REASONING_MODEL: str = "deepseek-r1-distill-qwen-32b"
+
+    def __init__(self):
+        self.valves = self.Valves()
+        self.name = "MWS Pipeline Router"
+        self._store = None
+
+    def _extract_text(self, content: Any) -> str:
+        """Извлечение чистого текста из сообщений разных форматов."""
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    t = item.get("text") or item.get("content")
+                    if isinstance(t, str):
+                        parts.append(t)
+            return "\n".join(parts)
+        return str(content)
+
+    async def _download_attachments(self, messages: List[dict]) -> List[dict]:
+        """Скачивает прикреплённые файлы из сообщений во временную папку."""
+        out = []
+        candidates = []
+        for m in messages:
+            for a in m.get("attachments", []) or []:
+                url, name = a.get("url"), a.get("name", "file")
+                if url:
+                    candidates.append((url, name))
+        if not candidates:
+            return out
+        async with aiohttp.ClientSession() as session:
+            tasks = [self._download_one(session, url, name) for url, name in candidates]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for r in results:
+                if isinstance(r, dict):
+                    out.append(r)
+        return out
+
+    async def _download_one(self, session: aiohttp.ClientSession, url: str, name: str) -> Optional[dict]:
+        """Скачивает один файл по URL."""
+        suffix = os.path.splitext(name)[1] or ""
+        mime, _ = mimetypes.guess_type(name)
+        mime = mime or "application/octet-stream"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        tmp.close()
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    os.unlink(tmp.name)
+                    return None
+                async with aiofiles.open(tmp.name, "wb") as f:
+                    await f.write(await resp.read())
+            return {
+                "path": tmp.name,
+                "name": name,
+                "mime": mime,
+                "type": "image" if mime.startswith("image/") else "file",
+            }
+        except Exception:
+            try:
+                os.unlink(tmp.name)
+            except:
+                pass
+            return None
+
+    async def pipe(
+        self,
+        body: dict,
+        __user__=None,
+        __event_emitter__=None,
+        __event_call__=None,
+        __files__=None,
+    ) -> AsyncIterator[str]:
+        from src.core.models import Message, Role, ChatRequest, IntentType
+        from src.core.mws_client import MWSClient
+        from src.agents.orchestrator import WorkspaceOrchestrator
+        from src.storage.chroma_store import ChromaMemoryStore
+        from src.config import get_settings
+
+        if getattr(self, "_store", None) is None:
+            self._store = ChromaMemoryStore()
+
+        messages = body.get("messages", []) or []
+        if not messages:
+            yield "Ошибка: сообщения не переданы"
+            return
+
+        user_msg = messages[-1]
+        user_text = self._extract_text(user_msg.get("content"))
+
+        # ── Быстрый обход системных задач (заголовки, подсказки) ─
+        user_text_lower = user_text.lower().strip()
+        is_internal_task = (
+            user_text_lower.startswith("### task:") or
+            "create a concise" in user_text_lower or
+            "suggest 3-5 relevant follow-up" in user_text_lower or
+            "title generation" in user_text_lower
+        )
+        if is_internal_task:
+            conversation = []
+            for raw_m in messages:
+                role_str = raw_m.get("role", "")
+                if role_str in ("user", "assistant", "system"):
+                    conversation.append(Message(role=Role(role_str), content=raw_m.get("content", "")))
+            async with MWSClient() as client:
+                async for chunk in client.chat_stream(
+                    messages=conversation,
+                    model=self.valves.CHAT_MODEL,
+                    intent=IntentType.TEXT,
+                ):
+                    yield chunk
+            return
+
+        # ── Основной пайплайн ─────────────────────────────────────
+        user_id = body.get("user", {}).get("id", "anonymous")
+        session_id = body.get("session_id", "default")
+
+        files_list = list(__files__ or [])
+        downloaded_paths = []
+
+        try:
+            downloaded = await self._download_attachments(messages)
+            if downloaded:
+                files_list.extend(downloaded)
+                downloaded_paths = [f["path"] for f in downloaded]
+
+            conversation: List[Message] = []
+            
+            for raw_m in messages:
+                role_str = raw_m.get("role", "")
+                raw_content = raw_m.get("content", "")
+                
+                if role_str not in ("user", "assistant", "system"):
+                    continue
+
+                if role_str == "user" and raw_m is user_msg:
+                    content_blocks = []
+                    text_content = self._extract_text(raw_content)
+
+                    if text_content:
+                        content_blocks.append({"type": "text", "text": text_content})
+
+                    # БЕРЕМ ОРИГИНАЛЬНЫЕ КАРТИНКИ ИЗ OPENWEBUI (БЕЗ ИСКАЖЕНИЯ MIME)
+                    if isinstance(raw_content, list):
+                        for item in raw_content:
+                            if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
+                                content_blocks.append(item)
+
+                    # ДОБАВЛЯЕМ ЗАГРУЖЕННЫЕ ФАЙЛЫ-ИЗОБРАЖЕНИЯ (СОХРАНЯЯ ИХ MIME-ТИП)
+                    for f in files_list:
+                        if f.get("mime", "").startswith("image/"):
+                            async with aiofiles.open(f["path"], "rb") as fp:
+                                file_bytes = await fp.read()
+                            b64 = base64.b64encode(file_bytes).decode()
+                            content_blocks.append({
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{f['mime']};base64,{b64}"}
+                            })
+
+                    if len(content_blocks) == 1 and content_blocks[0]["type"] == "text":
+                        conversation.append(Message(role=Role.USER, content=text_content))
+                    elif content_blocks:
+                        conversation.append(Message(role=Role.USER, content=content_blocks))
+
+                else:
+                    conversation.append(Message(role=Role(role_str), content=raw_content))
+
+            if not conversation:
+                yield "Ошибка: не удалось распознать сообщения"
+                return
+
+            settings = get_settings()
+            settings.model_general = self.valves.CHAT_MODEL
+            settings.model_vision = self.valves.VISION_MODEL
+            settings.model_reasoning = self.valves.REASONING_MODEL
+
+            request = ChatRequest(
+                user_id=user_id,
+                session_id=session_id,
+                messages=conversation,
+                metadata={},
+            )
+
+            async with MWSClient() as client:
+                orchestrator = WorkspaceOrchestrator(client=client, store=self._store)
+                async for chunk in orchestrator.process_stream(request):
+                    yield chunk
+
+        finally:
+            for path in downloaded_paths:
+                try:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                except Exception:
+                    pass
