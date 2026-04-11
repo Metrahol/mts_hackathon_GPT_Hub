@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     model_general: str = Field(default="mws-gpt-alpha")
     model_vision: str = Field(default="cotype-pro-vl-32b")
     model_reasoning: str = Field(default="deepseek-r1-distill-qwen-32b")
+    model_image_gen: str = Field(default="qwen-image-lightning")
     model_embedding: str = Field(default="bge-m3")
 
     # ── Хранилище (ChromaDB) ─────────────────────────────────

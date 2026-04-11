@@ -21,8 +21,9 @@ Analyze the user's latest message and dialogue history to determine intent and t
 
 INTENT TYPES:
 - TEXT: General conversation, greetings, simple Q&A based on your knowledge.
-- IMAGE: Working with images or requests for visual analysis.
+- IMAGE: Analysis of an attached image or photo.
 - FILE_ANALYSIS: User refers to an attached document (PDF, TXT, CSV) or asks to analyze file content.
+- GENERATE_IMAGE: User asks to draw, create, or generate a NEW image based on a prompt.
 
 AVAILABLE TOOLS:
 - deep_research: Use for multi-step deep research into a topic.
@@ -32,7 +33,7 @@ RULES:
 
 Response format:
 {
-  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS",
+  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS" | "GENERATE_IMAGE",
   "confidence": <float 0.0–1.0>,
   "reasoning": "your step-by-step reasoning",
   "requires_tools": ["<tool1>"],
@@ -40,10 +41,11 @@ Response format:
 }
 
 ## Decision Rules
-1. If images are mentioned or uploaded → IMAGE.
-2. If specifically asking about a loaded file (summarize, read) → FILE_ANALYSIS.
-3. Greetings or general talk → TEXT.
-4. Default → TEXT.
+1. If user explicitly asks to draw/generate an image -> GENERATE_IMAGE.
+2. If user uploaded an image and asks what is on it -> IMAGE.
+3. If specifically asking about a loaded file (summarize, read) -> FILE_ANALYSIS.
+4. Greetings or general talk -> TEXT.
+5. Default -> TEXT.
 
 Think step-by-step in "reasoning". Then choose ONE label.
 """
@@ -144,7 +146,8 @@ class IntentRouter:
             
             intent_raw = str(data.get("intent", "TEXT")).upper().strip()
             
-            if "IMAGE" in intent_raw: intent = IntentType.IMAGE
+            if "GENERATE" in intent_raw: intent = IntentType.GENERATE_IMAGE
+            elif "IMAGE" in intent_raw: intent = IntentType.IMAGE
             elif "FILE" in intent_raw: intent = IntentType.FILE_ANALYSIS
             else: intent = IntentType.TEXT
 

@@ -25,6 +25,7 @@ class IntentType(str, Enum):
     TEXT = "TEXT"               # Обычная генерация текста / вопросы
     IMAGE = "IMAGE"             # Генерация или редактирование изображений
     FILE_ANALYSIS = "FILE_ANALYSIS"  # Анализ прикрепленного документа
+    GENERATE_IMAGE = "GENERATE_IMAGE"
 
 
 class RouterDecision(BaseModel):
@@ -122,13 +123,15 @@ class ChatRequest(BaseModel):
 
     @property
     def has_images(self) -> bool:
-        """Проверяет наличие изображений в любом сообщении истории (включая предыдущие)."""
+        """Проверяет наличие изображений во ВСЕЙ истории диалога."""
         for m in self.messages:
             if m.role == Role.USER and isinstance(m.content, list):
-                if any(
-                    isinstance(p, dict) and p.get("type") == "image_url"
+                # Если хоть в одном сообщении пользователя есть картинка - фиксируем Vision-режим
+                has_img = any(
+                    isinstance(p, dict) and p.get("type") in ("image_url", "image")
                     for p in m.content
-                ):
+                )
+                if has_img:
                     return True
         return False
 

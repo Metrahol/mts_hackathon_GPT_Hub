@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import httpx
 import time
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional
@@ -161,6 +162,21 @@ class WorkspaceOrchestrator:
 
         # 2–4. Подготовка контекста
         ctx = await self._prepare_context(request)
+        user_message = ctx.decision.pure_user_query
+
+        # === ПЕРЕХВАТ ГЕНЕРАЦИИ ИЗОБРАЖЕНИЙ ===
+        if ctx.decision.intent == IntentType.GENERATE_IMAGE:
+            yield "🎨 *Рисую изображение, подождите пару секунд...*\n\n"
+            try:
+                img_data = await self._perform_image_generation(
+                    prompt=ctx.decision.pure_user_query, 
+                    model=_settings.model_image_gen
+                )
+                yield f"![Сгенерированное изображение]({img_data})\n"
+            except Exception as exc:
+                logger.error(f"[Orchestrator] Image generation failed: {exc}")
+                yield f"❌ **Ошибка генерации:** {exc}"
+            return # ОСТАНАВЛИВАЕМ СТРИМИНГ ТЕКСТА
 
         # 5. Стриминг ответа
         system_prompt = self._build_system_prompt(ctx)
@@ -188,6 +204,31 @@ class WorkspaceOrchestrator:
             )
         )
 
+    async def _perform_image_generation(self, prompt: str, model: str) -> str:
+        """Вызов MWS API для генерации картинки в base64."""
+        settings = get_settings()
+        base_url = settings.mws_base_url.rstrip("/")
+        headers = {
+            "Authorization": f"Bearer {settings.mws_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+            "size": "1024x1024",
+            "response_format": "b64_json"
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(f"{base_url}/images/generations", json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            if "data" in data and len(data["data"]) > 0:
+                b64 = data["data"][0].get("b64_json")
+                if b64:
+                    return f"data:image/png;base64,{b64}"
+            raise ValueError("No base64 data in response")
+
     # ── Приватные методы: этапы пайплайна ─────────────────────
 
     async def _prepare_context(self, request: ChatRequest) -> _RequestContext:
@@ -213,7 +254,7 @@ class WorkspaceOrchestrator:
         # Vision Lock
         if (
             request.has_images
-            and decision.intent not in (IntentType.IMAGE, IntentType.FILE_ANALYSIS)
+            and decision.intent not in (IntentType.IMAGE, IntentType.FILE_ANALYSIS, IntentType.GENERATE_IMAGE)
         ):
             decision.intent = IntentType.IMAGE
 

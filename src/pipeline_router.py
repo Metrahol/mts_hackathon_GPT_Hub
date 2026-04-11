@@ -14,6 +14,7 @@ import asyncio
 import base64
 import mimetypes
 import os
+import re
 import tempfile
 from typing import Any, List, Optional, AsyncIterator
 
@@ -49,6 +50,7 @@ class Pipe:
         CHAT_MODEL: str = "mws-gpt-alpha"
         VISION_MODEL: str = "cotype-pro-vl-32b"
         REASONING_MODEL: str = "deepseek-r1-distill-qwen-32b"
+        IMAGE_GEN_MODEL: str = "qwen-image-lightning"
 
     def __init__(self):
         self.valves = self.Valves()
@@ -189,6 +191,14 @@ class Pipe:
                 if role_str not in ("user", "assistant", "system"):
                     continue
 
+                # === ОЧИЩАЕМ ИСТОРИЮ ОТ ГИГАНТСКИХ BASE64 КАРТИНОК (Предотвращаем 400 Payload Too Large) ===
+                if role_str == "assistant" and isinstance(raw_content, str):
+                    raw_content = re.sub(
+                        r'!\[.*?\]\(data:image/[^;]+;base64,[^\)]+\)', 
+                        '[Сгенерированное ранее изображение]', 
+                        raw_content
+                    )
+
                 if role_str == "user" and raw_m is user_msg:
                     content_blocks = []
                     text_content = self._extract_text(raw_content)
@@ -229,6 +239,7 @@ class Pipe:
             settings.model_general = self.valves.CHAT_MODEL
             settings.model_vision = self.valves.VISION_MODEL
             settings.model_reasoning = self.valves.REASONING_MODEL
+            settings.model_image_gen = self.valves.IMAGE_GEN_MODEL
 
             request = ChatRequest(
                 user_id=user_id,
