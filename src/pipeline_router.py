@@ -51,7 +51,7 @@ class Pipe:
         VISION_MODEL: str = "cotype-pro-vl-32b"
         REASONING_MODEL: str = "deepseek-r1-distill-qwen-32b"
         IMAGE_GEN_MODEL: str = "qwen-image-lightning"
-        AUDIO_MODEL: str = "whisper-turbo-local"
+        AUDIO_MODEL: str = "whisper-medium"
 
     def __init__(self):
         self.valves = self.Valves()
@@ -292,6 +292,7 @@ class Pipe:
             settings.model_vision = self.valves.VISION_MODEL
             settings.model_reasoning = self.valves.REASONING_MODEL
             settings.model_image_gen = self.valves.IMAGE_GEN_MODEL
+            settings.model_audio = self.valves.AUDIO_MODEL
 
             request = ChatRequest(
                 user_id=user_id,
@@ -302,7 +303,7 @@ class Pipe:
 
             async with MWSClient() as client:
                 orchestrator = WorkspaceOrchestrator(client=client, store=self._store)
-                async for chunk in orchestrator.process_stream(request):
+                async for chunk in orchestrator.process_stream(request, __event_emitter__=__event_emitter__):
                     yield chunk
 
         finally:

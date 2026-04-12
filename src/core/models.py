@@ -26,6 +26,7 @@ class IntentType(str, Enum):
     IMAGE = "IMAGE"             # Генерация или редактирование изображений
     FILE_ANALYSIS = "FILE_ANALYSIS"  # Анализ прикрепленного документа
     GENERATE_IMAGE = "GENERATE_IMAGE"
+    GENERATE_PRESENTATION = "GENERATE_PRESENTATION"
 
 
 class RouterDecision(BaseModel):
@@ -89,6 +90,13 @@ class Message(BaseModel):
                 return {"role": self.role.value, "content": "..."}
             return {"role": self.role.value, "content": cleaned}
             
+        if isinstance(self.content, str):
+            if "data:image" in self.content and ";base64," in self.content:
+                import re
+                cleaned_content = re.sub(r'data:image/[^;]+;base64,[^)]+', '[Изображение]', self.content)
+                return {"role": self.role.value, "content": cleaned_content}
+            return {"role": self.role.value, "content": self.content or "..."}
+        
         return {"role": self.role.value, "content": self.content or "..."}
 
     def get_text_content(self) -> str:

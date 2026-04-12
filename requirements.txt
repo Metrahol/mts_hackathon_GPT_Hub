@@ -26,6 +26,8 @@ lxml>=5.2.1
 
 # --- Environment ---
 python-dotenv>=1.0.1
+static-ffmpeg
+
 
 # --- Testing ---
 pytest>=8.2.0

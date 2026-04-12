@@ -62,8 +62,8 @@ MWS_BASE_URL=https://api.gpt.mws.ru/v1
 # Интерактивный CLI с памятью
 python main.py
 
-# Или минимальный демо-скрипт
-python scratch/example_usage.py
+# Рекомендуемый запуск OpenWebUI (с автозагрузкой .env и FFmpeg)
+python run_webui.py
 ```
 
 ---

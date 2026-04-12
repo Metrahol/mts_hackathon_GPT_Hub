@@ -17,37 +17,29 @@ from src.core.mws_client import MWSClient
 
 # ── Системный промпт (English) ──────────────
 _ROUTER_SYSTEM_PROMPT = """You are a highly intelligent intent router for AI Workspace.
-Analyze the user's latest message and dialogue history to determine intent and tools.
+Analyze the user's latest message and dialogue history to determine intent.
 
-INTENT TYPES:
-- TEXT: General conversation, greetings, simple Q&A based on your knowledge.
+## INTENT TYPES:
+- TEXT: Greetings, general chat, or APPRECIATION of previous work (thanks, cool, great, done).
 - IMAGE: Analysis of an attached image or photo.
-- FILE_ANALYSIS: User refers to an attached document (PDF, TXT, CSV) or asks to analyze file content.
-- GENERATE_IMAGE: User asks to draw, create, or generate a NEW image based on a prompt.
+- FILE_ANALYSIS: Analyzing or summarizing attached documents (PDF, TXT, CSV).
+- GENERATE_IMAGE: Explicit request to draw, create, or generate a NEW image.
+- GENERATE_PRESENTATION: Explicit request to create, build, or generate a NEW presentation/slides.
 
-AVAILABLE TOOLS:
-- deep_research: Use for multi-step deep research into a topic.
-
-RULES:
-1. The response MUST be strictly in JSON format.
-
-Response format:
+## RESPONSE FORMAT:
+You MUST return ONLY a JSON object:
 {
-  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS" | "GENERATE_IMAGE",
-  "confidence": <float 0.0–1.0>,
-  "reasoning": "your step-by-step reasoning",
-  "requires_tools": ["<tool1>"],
-  "pure_user_query": "Cleaned user text. Exclude XML tags, <context> blocks, or system tasks like '### Task:'"
+  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS" | "GENERATE_IMAGE" | "GENERATE_PRESENTATION",
+  "confidence": 0.0-1.0,
+  "reasoning": "Briefly explain the intent detection, focusing on why it is either a NEW command or just reaction.",
+  "requires_tools": [],
+  "pure_user_query": "Extracted topic/prompt for generation tasks"
 }
 
-## Decision Rules
-1. If user explicitly asks to draw/generate an image -> GENERATE_IMAGE.
-2. If user uploaded an image and asks what is on it -> IMAGE.
-3. If specifically asking about a loaded file (summarize, read) -> FILE_ANALYSIS.
-4. Greetings or general talk -> TEXT.
-5. Default -> TEXT.
-
-Think step-by-step in "reasoning". Then choose ONE label.
+## DECISION RULES:
+1. **REACTION vs COMMAND**: If the user's last message is feedback ("круто", "спасибо", "done") without a NEW specific instruction, it's TEXT.
+2. **EXPLICIT TASK**: Trigger GENERATE_PRESENTATION only if the LAST message contains a direct request like "сделай", "создай", "презентация".
+3. **CONTEXT**: Use history only to resolve context (like "about that"). Never use history to repeat a previous task.
 """
 
 
@@ -71,11 +63,12 @@ class IntentRouter:
 
         for attempt in range(1, self._max_retries + 1):
             try:
+                # Используем Reasoning-модель для максимальной точности роутинга
                 raw = await self._client.chat(
                     messages=messages,
-                    model=self._client._settings.model_general,
+                    model=self._client._settings.model_reasoning,
                     temperature=0.0,
-                    max_tokens=512,
+                    max_tokens=1024,
                 )
                 logger.debug(f"[Router] Raw response: {raw}") # Логируем для отладки
                 decision = self._parse_response(raw)
@@ -86,10 +79,11 @@ class IntentRouter:
                 if attempt == self._max_retries:
                     # Если не удалось распарсить, но в тексте есть упоминания файлов/фото
                     lower_msg = user_message.lower()
-                    if "файл" in lower_msg or "документ" in lower_msg:
+                    if any(kw in lower_msg for kw in ("файл", "документ", "составь", "суммаризи")):
                         intent = IntentType.FILE_ANALYSIS
-                    elif "фото" in lower_msg or "изображ" in lower_msg or "картинк" in lower_msg:
-                        intent = IntentType.IMAGE
+                    elif any(kw in lower_msg for kw in ("нарисуй", "рисуй", "сгенерируй", "картинк", "фото")):
+                        # Если есть "нарисуй" - это генерация, а не просто анализ картинки
+                        intent = IntentType.GENERATE_IMAGE if "рисуй" in lower_msg or "сгенерируй" in lower_msg else IntentType.IMAGE
                     else:
                         intent = IntentType.TEXT
                         
@@ -118,14 +112,30 @@ class IntentRouter:
         current_date_str: str = "",
     ) -> list[Message]:
         system_content = _ROUTER_SYSTEM_PROMPT
+        # Очищаем запрос от системного шума RAG и OpenWebUI
+        user_message = self._clean_query(user_message)
+
         if current_date_str:
             system_content += f"\n\n[CURRENT SYSTEM TIME]\nToday is {current_date_str}."
 
         msgs: list[Message] = [
             Message(role=Role.SYSTEM, content=system_content)
         ]
+        
         if context:
-            msgs.extend(context[-4:])
+            # Очищаем историю от тяжелого технического шума (JSON, длинные списки)
+            # Это помогает роутеру не залипать на старом контексте
+            clean_context = []
+            for m in context[-4:]:
+                content = str(m.content)
+                if len(content) > 500 or "{" in content or "[" in content:
+                    # Если это был технический ответ про презентацию
+                    short_content = content[:100] + "... [LONG CONTENT REDACTED]"
+                    clean_context.append(Message(role=m.role, content=short_content))
+                else:
+                    clean_context.append(m)
+            msgs.extend(clean_context)
+
         msgs.append(Message(role=Role.USER, content=user_message))
         return msgs
 
@@ -146,7 +156,8 @@ class IntentRouter:
             
             intent_raw = str(data.get("intent", "TEXT")).upper().strip()
             
-            if "GENERATE" in intent_raw: intent = IntentType.GENERATE_IMAGE
+            if "GENERATE_IMAGE" in intent_raw: intent = IntentType.GENERATE_IMAGE
+            elif "PRESENTATION" in intent_raw or "ПРЕЗЕНТАЦ" in intent_raw.upper(): intent = IntentType.GENERATE_PRESENTATION
             elif "IMAGE" in intent_raw: intent = IntentType.IMAGE
             elif "FILE" in intent_raw: intent = IntentType.FILE_ANALYSIS
             else: intent = IntentType.TEXT
@@ -160,3 +171,15 @@ class IntentRouter:
             )
         except (KeyError, json.JSONDecodeError, ValueError) as exc:
             raise ValueError(f"Некорректный JSON: {exc}")
+
+    @staticmethod
+    def _clean_query(text: str) -> str:
+        """
+        Удаляет из запроса системный шум, который инжектит OpenWebUI или RAG.
+        """
+        # Удаляем блоки profile/test и инъекции RAG
+        text = re.sub(r"profile\s+.*?\s+Найден \d+ источник.*?(?=\n\n|$)", "", text, flags=re.DOTALL | re.IGNORECASE)
+        # Удаляем системные задачи ### task:
+        text = re.sub(r"### task:.*?(?=\n\n|$)", "", text, flags=re.DOTALL | re.IGNORECASE)
+        # Удаляем лишние переносы строк
+        return text.strip()

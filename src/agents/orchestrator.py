@@ -15,11 +15,22 @@ src/agents/orchestrator.py
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import httpx
+import json
+import os
+import platform
+import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Optional
+from io import BytesIO
+from typing import AsyncIterator, Optional, Dict
+
+try:
+    from pptx import Presentation
+except ImportError:
+    Presentation = None
 
 from loguru import logger
 
@@ -146,7 +157,7 @@ class WorkspaceOrchestrator:
 
     # ── Публичные методы: стриминг ───────────────────────────────
 
-    async def process_stream(self, request: ChatRequest) -> AsyncIterator[str]:
+    async def process_stream(self, request: ChatRequest, __event_emitter__=None) -> AsyncIterator[str]:
         """
         Стриминговая версия обработки запроса.
         """
@@ -164,6 +175,20 @@ class WorkspaceOrchestrator:
         ctx = await self._prepare_context(request)
         user_message = ctx.decision.pure_user_query
 
+        # Выводим интент в статус-бар для прозрачности
+        if __event_emitter__:
+            intent_map = {
+                IntentType.TEXT: "Общение",
+                IntentType.IMAGE: "Анализ изображения",
+                IntentType.FILE_ANALYSIS: "Анализ файлов",
+                IntentType.GENERATE_IMAGE: "Генерация изображения",
+                IntentType.GENERATE_PRESENTATION: "Создание презентации"
+            }
+            await __event_emitter__({
+                "type": "status", 
+                "data": {"description": f"Намерение: {intent_map.get(ctx.decision.intent, 'Обработка')}", "done": False}
+            })
+
         # === ПЕРЕХВАТ ГЕНЕРАЦИИ ИЗОБРАЖЕНИЙ ===
         if ctx.decision.intent == IntentType.GENERATE_IMAGE:
             yield "🎨 *Рисую изображение, подождите пару секунд...*\n\n"
@@ -176,6 +201,28 @@ class WorkspaceOrchestrator:
             except Exception as exc:
                 logger.error(f"[Orchestrator] Image generation failed: {exc}")
                 yield f"❌ **Ошибка генерации:** {exc}"
+            return # ОСТАНАВЛИВАЕМ СТРИМИНГ ТЕКСТА
+
+        # === ПЕРЕХВАТ ПРЕЗЕНТАЦИЙ ===
+        if ctx.decision.intent == IntentType.GENERATE_PRESENTATION:
+            # Убрали лишний yield, так как статус теперь в статус-баре
+            try:
+                links = await self._perform_presentation_generation(ctx.decision.pure_user_query, __event_emitter__=__event_emitter__)
+                
+                msg = "✅ **Презентация успешно создана!**\n\n"
+                msg += f"[📥 Скачать PPTX]({links['pptx']})"
+                if links.get("pdf"):
+                    msg += f" | [📥 Скачать PDF]({links['pdf']})"
+                msg += "\n\n---\n*💡 Подсказка: Вы можете попросить сделать презентацию в стиле: dark (темный), minimalism (минимум деталей), future (футуристичный) или colorful (яркий).*"
+                
+                yield msg
+            except Exception as exc:
+                logger.error(f"[Orchestrator] Presentation generation failed: {exc}")
+                yield f"❌ **Ошибка создания презентации:** {exc}"
+            
+            # Финальный статус для очистки индикаторов
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "Завершено", "done": True}})
             return # ОСТАНАВЛИВАЕМ СТРИМИНГ ТЕКСТА
 
         # 5. Стриминг ответа
@@ -228,6 +275,321 @@ class WorkspaceOrchestrator:
                 if b64:
                     return f"data:image/png;base64,{b64}"
             raise ValueError("No base64 data in response")
+
+    async def _pptx_parse_request(self, prompt: str, settings, headers) -> dict:
+        logger.info("🧠 Анализирую запрос пользователя...")
+        system_prompt = (
+            "Ты аналитик запросов. Вытащи из текста 3 параметра: "
+            "1. 'topic': Точная тема презентации. "
+            "2. 'theme': Выбери один стиль: basic, minimalism, dark, colorful, future. Если не указан — basic. "
+            "3. 'slides': Количество слайдов (число). Если не указано — верни 8. "
+            "Отвечай ТОЛЬКО строгим JSON. Пример: {\"topic\": \"...\", \"theme\": \"dark\", \"slides\": 10}"
+        )
+        payload = {
+            "model": "mws-gpt-alpha",
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"}
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+            except Exception as e:
+                logger.error(f"❌ Ошибка Роутера: {e}")
+                return {"topic": prompt, "theme": "basic", "slides": 8}
+
+    async def _pptx_get_skeleton(self, topic: str, slide_count: int, settings, headers) -> dict:
+        logger.info(f"🦴 Создаю структуру на {slide_count} слайдов...")
+        system_prompt = (
+            f"Ты архитектор презентаций. Создай структуру на тему '{topic}'. "
+            f"АБСОЛЮТНО КРИТИЧНО: Сделай ровно {slide_count} слайдов! "
+            "Верни ТОЛЬКО типы и заголовки. Поля content НЕ НУЖНЫ. "
+            "Чередуй макеты: 'text', 'columns', 'image'. Первый всегда 'title', последний 'section' с подписью 'Спасибо за внимание!'. "
+            "НИКОГДА НЕ ОСТАВЛЯЙ 'title' ПУСТЫМ! "
+            "Отвечай ТОЛЬКО строгим JSON: {\"slides\": [{\"type\": \"...\", \"title\": \"...\"}, ...]}"
+        )
+        payload = {
+            "model": "mws-gpt-alpha",
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Сделай структуру."}],
+            "response_format": {"type": "json_object"}
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+            except Exception as e:
+                logger.error(f"❌ Ошибка Скелета: {e}")
+                return None
+
+    async def _pptx_get_slide_content(self, topic: str, s_type: str, title: str, settings, headers) -> dict:
+        if s_type in ["title", "section"]:
+            return {"content": ""}
+
+        system_prompt = (
+            f"Ты копирайтер. Тема презентации: '{topic}'. "
+            f"Сейчас ты пишешь контент ТОЛЬКО для одного слайда. Тип: '{s_type}', Заголовок: '{title}'. "
+            "Правила ответа: "
+            "- Если тип 'text': верни {\"content\": \"Глубокий абзац текста на 3-4 предложения\"}. "
+            "- Если тип 'columns': верни {\"content\": [{\"sub\": \"Заголовок 1\", \"txt\": \"Текст 1\"}, {\"sub\": \"Заголовок 2\", \"txt\": \"Текст 2\"}]}. Строго 2 объекта, не так много текста, 2 предложения максимум "
+            "- Если тип 'image': верни {\"content\": \"ОДИН  АБЗАЦ (максимум 3 предложения, самая суть). Не пиши много, чтобы текст не пулетел за слайд!\", \"image_query\": \"запрос для картинки на английском (2-3 слова)\"}. "
+            "Отвечай ТОЛЬКО строгим JSON."
+        )
+        payload = {
+            "model": "mws-gpt-alpha",
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Напиши контент."}],
+            "response_format": {"type": "json_object"}
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+            except Exception as e:
+                logger.error(f"❌ Ошибка Контента: {e}")
+                return {"content": "Ошибка генерации контента"}
+
+    async def _pptx_get_image(self, query: str, settings, headers) -> Optional[BytesIO]:
+        logger.info(f"🎨 Рисую: {query}...")
+        payload = {"model": "qwen-image", "prompt": f"Clean 3d illustration, minimal corporate style, plain background, NO TEXT: {query}", "n": 1}
+        async with httpx.AsyncClient(timeout=90.0, follow_redirects=True) as client:
+            try:
+                resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/images/generations", headers=headers, json=payload)
+                resp.raise_for_status()
+                img_item = resp.json().get("data", [{}])[0]
+                if img_item.get("b64_json"): return BytesIO(base64.b64decode(img_item["b64_json"]))
+                elif img_item.get("url"): return BytesIO((await client.get(img_item["url"])).content)
+            except Exception as e:
+                logger.error(f"❌ Ошибка картинки: {e}")
+                raise ValueError("No base64 data in response")
+
+    @staticmethod
+    def _convert_windows_sync(input_path: str, output_path: str):
+        """Синхронная конвертация через PowerPoint COM API для Windows."""
+        import comtypes.client
+        # Инициализация COM для фонового потока
+        comtypes.CoInitialize() 
+        powerpoint = None
+        try:
+            powerpoint = comtypes.client.CreateObject("Powerpoint.Application")
+            # Открываем презентацию без окна
+            presentation = powerpoint.Presentations.Open(input_path, WithWindow=False)
+            # 32 - это формат PDF
+            presentation.SaveAs(output_path, 32)
+            presentation.Close()
+            return output_path
+        finally:
+            if powerpoint:
+                powerpoint.Quit()
+            comtypes.CoUninitialize()
+
+    async def _convert_pptx_to_pdf(self, input_path: str) -> Optional[str]:
+        """Асинхронный оркестратор конвертации (Windows/Linux)."""
+        input_path = os.path.abspath(input_path)
+        output_path = input_path.replace(".pptx", ".pdf")
+        
+        if platform.system() == "Windows":
+            logger.info("🖥️ Windows detected. Using comtypes/PowerPoint in background thread...")
+            try:
+                return await asyncio.to_thread(self._convert_windows_sync, input_path, output_path)
+            except Exception as e:
+                logger.error(f"❌ Windows conversion failed: {e}")
+                return None
+        else:
+            logger.info("🐧 Linux/Docker detected. Using LibreOffice asynchronously...")
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    'libreoffice', '--headless', '--convert-to', 'pdf', 
+                    input_path, '--outdir', os.path.dirname(input_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, stderr = await process.communicate()
+                if process.returncode == 0:
+                    return output_path
+                else:
+                    logger.error(f"❌ Linux conversion failed: {stderr.decode()}")
+                    return None
+            except Exception as e:
+                logger.error(f"❌ Linux conversion failed: {e}")
+                return None
+
+    async def _perform_presentation_generation(self, prompt: str, __event_emitter__=None) -> Dict[str, str]:
+        """Спрашивает LLM структуру в JSON и генерирует PPTX файл."""
+        if Presentation is None:
+            raise ImportError("Library 'python-pptx' is not installed. Please run '.venv\\Scripts\\pip install python-pptx'")
+            
+        from src.config import get_settings
+        import os
+        from pptx.util import Inches
+        
+        settings = get_settings()
+        headers = {
+            "Authorization": f"Bearer {settings.mws_api_key}",
+            "Content-Type": "application/json"
+        }
+
+        # Вспомогательная функция для обновления статуса в OpenWebUI
+        async def update_status(msg: str, done: bool = False):
+            if __event_emitter__:
+                await __event_emitter__({
+                    "type": "status",
+                    "data": {"description": msg, "done": done}
+                })
+
+        # 1. АНАЛИЗ ЗАПРОСА
+        await update_status("🧠 Анализирую запрос пользователя...")
+        parsed_req = await self._pptx_parse_request(prompt, settings, headers)
+        topic = parsed_req.get("topic", prompt)
+        theme = parsed_req.get("theme", "basic")
+        slide_count = parsed_req.get("slides", 8)
+        
+        # 2. СКЕЛЕТ
+        await update_status(f"🦴 Создаю структуру на {slide_count} слайдов...")
+        skeleton = await self._pptx_get_skeleton(topic, slide_count, settings, headers)
+        if not skeleton:
+            raise ValueError("Не удалось создать структуру презентации")
+
+        # 3. ПОДГОТОВКА ШАБЛОНА
+        template_path = os.path.join("templates", f"{theme}.pptx")
+        if not os.path.exists(template_path):
+            template_path = "templates/basic.pptx"
+        
+        prs = Presentation(template_path)
+        # Очистка шаблона от старых слайдов
+        xml_slides = prs.slides._sldIdLst
+        for sld in list(xml_slides):
+            prs.part.drop_rel(sld.rId)
+            xml_slides.remove(sld)
+
+        # 4. НАПОЛНЕНИЕ (Цикл по каждому слайду)
+        slides_data = skeleton.get("slides", [])
+        total = len(slides_data)
+        
+        for idx, slide_info in enumerate(slides_data):
+            s_type = slide_info.get("type", "text")
+            title = slide_info.get("title", f"Слайд {idx+1}")
+            if not str(title).strip() and s_type != "section": 
+                title = f"Слайд {idx+1}"
+
+            await update_status(f"✍️ [{idx+1}/{total}] Пишу контент: {title}...")
+            
+            slide_content_data = await self._pptx_get_slide_content(topic, s_type, title, settings, headers)
+            content = slide_content_data.get("content", "")
+            
+            try:
+                l_idx = {"title": 0, "text": 1, "columns": 2, "image": 3, "section": 4}.get(s_type, 1)
+                if l_idx >= len(prs.slide_layouts): l_idx = 1
+                slide = prs.slides.add_slide(prs.slide_layouts[l_idx])
+                
+                # Поиск заголовка
+                title_shape = slide.shapes.title
+                if not title_shape:
+                    txt_shapes = [s for s in slide.shapes if s.has_text_frame]
+                    if txt_shapes: title_shape = min(txt_shapes, key=lambda s: s.top)
+                if title_shape:
+                    title_shape.text = str(title)
+
+                # Логика для колонок
+                if s_type == "columns" and isinstance(content, list):
+                    boxes = [s for s in slide.shapes if s.has_text_frame and s != title_shape]
+                    boxes.sort(key=lambda s: (round(s.top / 100000), s.left))
+                    if len(boxes) >= 4 and len(content) == 2:
+                        boxes[0].text = str(content[0].get("sub", ""))
+                        boxes[2].text = str(content[0].get("txt", ""))
+                        boxes[1].text = str(content[1].get("sub", ""))
+                        boxes[3].text = str(content[1].get("txt", ""))
+                    else:
+                        for i, item in enumerate(content[:len(boxes)]):
+                            boxes[i].text = str(item.get("sub", "")) + "\n" + str(item.get("txt", ""))
+
+                # Логика для картинки
+                elif s_type == "image":
+                    txt = "\n".join(content) if isinstance(content, list) else str(content)
+                    try: slide.placeholders[1].text = txt
+                    except KeyError:
+                        boxes = [s for s in slide.shapes if s.has_text_frame and s != title_shape]
+                        if boxes: max(boxes, key=lambda s: s.width * s.height).text = txt
+                        
+                    img_query = slide_content_data.get("image_query", title)
+                    img_stream = await self._pptx_get_image(img_query, settings, headers)
+                    if img_stream:
+                        pic_ph = next((p for p in slide.placeholders if p.placeholder_format.type in [18, 7]), None)
+                        if pic_ph: pic_ph.insert_picture(img_stream)
+                        else: slide.shapes.add_picture(img_stream, Inches(5.2), Inches(1.8), width=Inches(4.3))
+
+                # Логика для обычного текста
+                else:
+                    if s_type not in ["title", "section"]:
+                        txt = "\n".join(content) if isinstance(content, list) else str(content)
+                        try: slide.placeholders[1].text = txt
+                        except KeyError:
+                            boxes = [s for s in slide.shapes if s.has_text_frame and s != title_shape]
+                            if boxes: max(boxes, key=lambda s: s.width * s.height).text = txt
+                            
+            except Exception as e:
+                logger.error(f"Ошибка слайда {idx+1}: {e}")
+
+        # 5. ПОДГОТОВКА ФАЙЛОВ И КОНВЕРТАЦИЯ
+        await update_status("📄 Сохраняю и подготавливаю PDF...")
+        
+        links = {"pptx": "", "pdf": ""}
+        
+        # Используем временную директорию для конвертации
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pptx_path = os.path.join(tmp_dir, "presentation.pptx")
+            prs.save(pptx_path)
+            
+            # Конвертируем в PDF
+            pdf_path = await self._convert_pptx_to_pdf(pptx_path)
+            
+            await update_status("☁️ Загружаю файлы в облако...")
+            
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                # Загружаем PPTX (Возврат к TmpFiles с ретраями)
+                for attempt in range(3):
+                    try:
+                        with open(pptx_path, "rb") as f:
+                            files = {'file': ('presentation.pptx', f.read(), 'application/vnd.openxmlformats-officedocument.presentationml.presentation')}
+                            resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files, timeout=60.0)
+                            if resp.status_code == 200:
+                                res_json = resp.json()
+                                if res_json.get('status') == 'success':
+                                    links["pptx"] = res_json['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
+                                    logger.info(f"PPTX uploaded to TmpFiles: {links['pptx']}")
+                                    break
+                            logger.warning(f"PPTX upload attempt {attempt+1} failed: {resp.status_code} {resp.text}")
+                    except Exception as e:
+                        logger.error(f"PPTX upload error: {e}")
+                    await asyncio.sleep(1)
+
+                # Загружаем PDF (Возврат к TmpFiles с ретраями)
+                if pdf_path and os.path.exists(pdf_path):
+                    for attempt in range(3):
+                        try:
+                            with open(pdf_path, "rb") as f:
+                                files = {'file': ('presentation.pdf', f.read(), 'application/pdf')}
+                                resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files, timeout=60.0)
+                                if resp.status_code == 200:
+                                    res_json = resp.json()
+                                    if res_json.get('status') == 'success':
+                                        links["pdf"] = res_json['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
+                                        logger.info(f"PDF uploaded to TmpFiles: {links['pdf']}")
+                                        break
+                                logger.warning(f"PDF upload attempt {attempt+1} failed: {resp.status_code} {resp.text}")
+                        except Exception as e:
+                            logger.error(f"PDF upload error: {e}")
+                        await asyncio.sleep(1)
+
+            # Если облако недоступно для обоих, делаем fallback на Base64 для PPTX
+            if not links["pptx"]:
+                with open(pptx_path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                    links["pptx"] = f"data:application/vnd.openxmlformats-officedocument.presentationml.presentation;base64,{b64}"
+
+        await update_status("✅ Презентация полностью готова!", done=True)
+        return links
 
     # ── Приватные методы: этапы пайплайна ─────────────────────
 
