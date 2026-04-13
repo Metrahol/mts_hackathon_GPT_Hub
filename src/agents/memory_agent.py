@@ -18,6 +18,7 @@ from src.config import get_settings
 from src.core.models import Fact, MemoryContext, Message, Role
 from src.core.mws_client import MWSClient
 from src.storage.chroma_store import ChromaMemoryStore
+from src.core.utils import parse_json_robust
 
 _settings = get_settings()
 
@@ -78,15 +79,28 @@ class FactExtractor:
 
         async with MWSClient() as client:
             try:
+                # Пытаемся извлечь факты основной моделью
                 raw = await client.chat(
                     messages=messages,
                     model=_settings.model_general,
                     temperature=0.0,
-                    max_tokens=512,
+                    max_tokens=4096,
                 )
+            except Exception as exc:
+                # Если 401 (модель недоступна для команды) или другая ошибка — откатываемся на mws-gpt-alpha
+                logger.warning(f"⚠️ [FALLBACK] Память: модель {_settings.model_general} сбойнула ({exc}). Переключаюсь на mws-gpt-alpha...")
+                raw = await client.chat(
+                    messages=messages,
+                    model="mws-gpt-alpha",
+                    temperature=0.0,
+                    max_tokens=2048,
+                )
+
+            try:
+                # logger.info(f"[FactExtractor] Raw response: {raw}")
                 candidates = self._parse_facts(raw, user_id)
             except Exception as exc:
-                logger.error(f"[FactExtractor] Ошибка извлечения: {exc}")
+                logger.error(f"[FactExtractor] Ошибка парсинга: {exc}")
                 return []
 
             if not candidates:
@@ -101,7 +115,7 @@ class FactExtractor:
                 for i, (fact, emb) in enumerate(zip(candidates, candidate_embeddings)):
                     is_duplicate = False
                     for j in range(len(unique_new_facts)):
-                        if cosine_similarity(emb, candidate_embeddings[j]) > 0.85:
+                        if cosine_similarity(emb, unique_new_facts[j].content_embedding) if hasattr(unique_new_facts[j], 'content_embedding') else 0.0 > 0.85:
                             is_duplicate = True
                             break
                     if not is_duplicate:
@@ -141,13 +155,14 @@ class FactExtractor:
         )
         return final_facts_to_save
 
-    @staticmethod
-    def _parse_facts(raw: str, user_id: str) -> list[Fact]:
-        cleaned = re.sub(r"```(?:json)?\s*", "", raw).strip().rstrip("`").strip()
-        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
-        if not match:
+    def _parse_facts(self, raw: str, user_id: str) -> list[Fact]:
+        """Парсинг JSON из ответа модели с поддержкой reasoning-блоков."""
+        data = parse_json_robust(raw)
+
+        if not data or not isinstance(data, list):
+            logger.warning("[FactExtractor] JSON массив не найден в ответе")
             return []
-        data = json.loads(match.group())
+
         facts: list[Fact] = []
         for item in data:
             if isinstance(item, dict) and "content" in item:
@@ -159,6 +174,7 @@ class FactExtractor:
                     )
                 )
         return facts
+        
 
 
 class ContextInjector:

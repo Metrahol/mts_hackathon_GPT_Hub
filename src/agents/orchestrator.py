@@ -48,6 +48,7 @@ from src.core.models import (
 )
 from src.core.mws_client import MWSClient
 from src.storage.chroma_store import ChromaMemoryStore
+from src.core.utils import parse_json_robust
 
 _settings = get_settings()
 
@@ -106,7 +107,7 @@ class WorkspaceOrchestrator:
         # 1. Быстрый обход системных задач
         if self._is_internal_task(user_message):
             reply = await self._client.chat(
-                messages=request.messages, model="mws-gpt-alpha", max_tokens=200
+                messages=request.messages, model=_settings.model_general, max_tokens=200
             )
             return ChatResponse(
                 session_id=request.session_id,
@@ -127,13 +128,23 @@ class WorkspaceOrchestrator:
         # Выбор модели: если есть изображения, используем Vision-модель, иначе основную
         target_model = _settings.model_vision if request.has_images else _settings.model_general
 
-        reply = await self._client.chat(
-            messages=raw_msgs,
-            model=target_model,
-            temperature=0.7,
-            max_tokens=4000,
-            intent=ctx.decision.intent,
-        )
+        try:
+            reply = await self._client.chat(
+                messages=raw_msgs,
+                model=target_model,
+                temperature=0.7,
+                max_tokens=4000,
+                intent=ctx.decision.intent,
+            )
+        except Exception as exc:
+            logger.warning(f"⚠️ [FALLBACK] Модель {target_model} недоступна ({exc}). Переключаюсь на mws-gpt-alpha...")
+            reply = await self._client.chat(
+                messages=raw_msgs,
+                model="mws-gpt-alpha",
+                temperature=0.7,
+                max_tokens=4000,
+                intent=ctx.decision.intent,
+            )
 
         # 6. Фоновое извлечение новых фактов
         asyncio.create_task(
@@ -166,7 +177,7 @@ class WorkspaceOrchestrator:
         # 1. Быстрый обход системных задач
         if self._is_internal_task(user_message):
             async for chunk in self._client.chat_stream(
-                messages=request.messages, model="mws-gpt-alpha", max_tokens=200
+                messages=request.messages, model=_settings.model_general, max_tokens=200
             ):
                 yield chunk
             return
@@ -174,20 +185,6 @@ class WorkspaceOrchestrator:
         # 2–4. Подготовка контекста
         ctx = await self._prepare_context(request)
         user_message = ctx.decision.pure_user_query
-
-        # Выводим интент в статус-бар для прозрачности
-        if __event_emitter__:
-            intent_map = {
-                IntentType.TEXT: "Общение",
-                IntentType.IMAGE: "Анализ изображения",
-                IntentType.FILE_ANALYSIS: "Анализ файлов",
-                IntentType.GENERATE_IMAGE: "Генерация изображения",
-                IntentType.GENERATE_PRESENTATION: "Создание презентации"
-            }
-            await __event_emitter__({
-                "type": "status", 
-                "data": {"description": f"Намерение: {intent_map.get(ctx.decision.intent, 'Обработка')}", "done": False}
-            })
 
         # === ПЕРЕХВАТ ГЕНЕРАЦИИ ИЗОБРАЖЕНИЙ ===
         if ctx.decision.intent == IntentType.GENERATE_IMAGE:
@@ -233,13 +230,24 @@ class WorkspaceOrchestrator:
         target_model = _settings.model_vision if request.has_images else _settings.model_general
 
         full_reply_parts: list[str] = []
-        async for chunk in self._client.chat_stream(
-            messages=messages_for_llm,
-            model=target_model,
-            intent=ctx.decision.intent,
-        ):
-            full_reply_parts.append(chunk)
-            yield chunk
+        try:
+            async for chunk in self._client.chat_stream(
+                messages=messages_for_llm,
+                model=target_model,
+                intent=ctx.decision.intent,
+            ):
+                full_reply_parts.append(chunk)
+                yield chunk
+        except Exception as exc:
+            logger.warning(f"⚠️ [FALLBACK] Стрим {target_model} сбойнул ({exc}). Переключаюсь на mws-gpt-alpha...")
+            if not full_reply_parts:
+                async for chunk in self._client.chat_stream(
+                    messages=messages_for_llm,
+                    model="mws-gpt-alpha",
+                    intent=ctx.decision.intent,
+                ):
+                    full_reply_parts.append(chunk)
+                    yield chunk
 
         # 6. Фоновое извлечение фактов
         asyncio.create_task(
@@ -294,7 +302,12 @@ class WorkspaceOrchestrator:
             try:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
-                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+                raw_content = resp.json()["choices"][0]["message"]["content"]
+                logger.info(f"[Orchestrator] Raw request analysis: {raw_content}")
+                parsed = parse_json_robust(raw_content)
+                if not parsed or not isinstance(parsed, dict):
+                    raise ValueError("Failed to parse request analysis JSON")
+                return parsed
             except Exception as e:
                 logger.error(f"❌ Ошибка Роутера: {e}")
                 return {"topic": prompt, "theme": "basic", "slides": 8}
@@ -303,9 +316,10 @@ class WorkspaceOrchestrator:
         logger.info(f"🦴 Создаю структуру на {slide_count} слайдов...")
         system_prompt = (
             f"Ты архитектор презентаций. Создай структуру на тему '{topic}'. "
-            f"АБСОЛЮТНО КРИТИЧНО: Сделай ровно {slide_count} слайдов! "
+            f"АБСОЛЮТНО КРИТИЧНО: Сделай ровно {slide_count} слайдов (включая заглавный и финальный)! "
             "Верни ТОЛЬКО типы и заголовки. Поля content НЕ НУЖНЫ. "
             "Чередуй макеты: 'text', 'columns', 'image'. Первый всегда 'title', последний 'section' с подписью 'Спасибо за внимание!'. "
+            f"Всего должно быть ровно {slide_count} элементов в массиве 'slides'. "
             "НИКОГДА НЕ ОСТАВЛЯЙ 'title' ПУСТЫМ! "
             "Отвечай ТОЛЬКО строгим JSON: {\"slides\": [{\"type\": \"...\", \"title\": \"...\"}, ...]}"
         )
@@ -318,7 +332,12 @@ class WorkspaceOrchestrator:
             try:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
-                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+                raw_content = resp.json()["choices"][0]["message"]["content"]
+                logger.info(f"[Orchestrator] Raw skeleton: {raw_content}")
+                parsed = parse_json_robust(raw_content)
+                if not parsed or not isinstance(parsed, dict):
+                    raise ValueError("Failed to parse skeleton JSON")
+                return parsed
             except Exception as e:
                 logger.error(f"❌ Ошибка Скелета: {e}")
                 return None
@@ -345,7 +364,12 @@ class WorkspaceOrchestrator:
             try:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
-                return json.loads(resp.json()["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip())
+                raw_content = resp.json()["choices"][0]["message"]["content"]
+                logger.info(f"[Orchestrator] Raw slide content ({title}): {raw_content}")
+                parsed = parse_json_robust(raw_content)
+                if not parsed or not isinstance(parsed, dict):
+                    raise ValueError("Failed to parse slide content JSON")
+                return parsed
             except Exception as e:
                 logger.error(f"❌ Ошибка Контента: {e}")
                 return {"content": "Ошибка генерации контента"}
@@ -464,7 +488,11 @@ class WorkspaceOrchestrator:
             xml_slides.remove(sld)
 
         # 4. НАПОЛНЕНИЕ (Цикл по каждому слайду)
+        # Умный лимит: если слайдов больше чем просили, сохраняем структуру (начало + финальный слайд)
         slides_data = skeleton.get("slides", [])
+        if len(slides_data) > slide_count and slide_count > 1:
+            slides_data = slides_data[:slide_count-1] + [slides_data[-1]]
+        
         total = len(slides_data)
         
         for idx, slide_info in enumerate(slides_data):
@@ -613,11 +641,9 @@ class WorkspaceOrchestrator:
             current_date_str=current_date_str,
         )
 
-        # Vision Lock
-        if (
-            request.has_images
-            and decision.intent not in (IntentType.IMAGE, IntentType.FILE_ANALYSIS, IntentType.GENERATE_IMAGE)
-        ):
+        # Vision Lock: если есть картинки и роутер не нашел специфичного интента, 
+        # принудительно включаем режим анализа изображений
+        if request.has_images and decision.intent == IntentType.TEXT:
             decision.intent = IntentType.IMAGE
 
         # Шаг 4: Выполнение инструментов

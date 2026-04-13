@@ -47,9 +47,13 @@ def main():
         
     cmd = [webui_exe, "serve"]
     
+    # Устанавливаем кодировку UTF-8 для корректной работы с эмодзи на Windows
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    
     try:
         # Запускаем и пробрасываем вывод в текущую консоль
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, env=env)
     except KeyboardInterrupt:
         print("\n[STOP] Server stopped by user.")
     except subprocess.CalledProcessError as e:

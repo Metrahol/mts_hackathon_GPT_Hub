@@ -14,6 +14,7 @@ from loguru import logger
 
 from src.core.models import IntentType, Message, Role, RouterDecision
 from src.core.mws_client import MWSClient
+from src.core.utils import parse_json_robust
 
 # ── Системный промпт (English) ──────────────
 _ROUTER_SYSTEM_PROMPT = """You are a highly intelligent intent router for AI Workspace.
@@ -70,27 +71,18 @@ class IntentRouter:
                     temperature=0.0,
                     max_tokens=1024,
                 )
-                logger.debug(f"[Router] Raw response: {raw}") # Логируем для отладки
+                logger.info(f"[Router] Raw response: {raw}")
                 decision = self._parse_response(raw)
                 return decision
 
             except (ValueError, json.JSONDecodeError) as exc:
                 logger.warning(f"[Router] Ошибка парсинга на попытке {attempt}: {exc}")
                 if attempt == self._max_retries:
-                    # Если не удалось распарсить, но в тексте есть упоминания файлов/фото
-                    lower_msg = user_message.lower()
-                    if any(kw in lower_msg for kw in ("файл", "документ", "составь", "суммаризи")):
-                        intent = IntentType.FILE_ANALYSIS
-                    elif any(kw in lower_msg for kw in ("нарисуй", "рисуй", "сгенерируй", "картинк", "фото")):
-                        # Если есть "нарисуй" - это генерация, а не просто анализ картинки
-                        intent = IntentType.GENERATE_IMAGE if "рисуй" in lower_msg or "сгенерируй" in lower_msg else IntentType.IMAGE
-                    else:
-                        intent = IntentType.TEXT
-                        
+                    logger.warning("[Router] Все попытки исчерпаны. Откат к IntentType.TEXT.")
                     return RouterDecision(
-                        intent=intent,
+                        intent=IntentType.TEXT,
                         confidence=0.5,
-                        reasoning="Fallback logic based on keywords",
+                        reasoning=f"Fallback after {attempt} failed attempts: {exc}",
                         requires_tools=[],
                         pure_user_query=user_message,
                     )
@@ -144,33 +136,34 @@ class IntentRouter:
         """
         Извлечение JSON из ответа модели.
         """
-        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-        cleaned = re.sub(r"```(?:json)?\s*", "", cleaned).strip().rstrip("`").strip()
+        data = parse_json_robust(raw)
 
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            raise ValueError(f"JSON не найден в ответе")
-
-        try:
-            data = json.loads(match.group())
-            
-            intent_raw = str(data.get("intent", "TEXT")).upper().strip()
-            
-            if "GENERATE_IMAGE" in intent_raw: intent = IntentType.GENERATE_IMAGE
-            elif "PRESENTATION" in intent_raw or "ПРЕЗЕНТАЦ" in intent_raw.upper(): intent = IntentType.GENERATE_PRESENTATION
-            elif "IMAGE" in intent_raw: intent = IntentType.IMAGE
-            elif "FILE" in intent_raw: intent = IntentType.FILE_ANALYSIS
-            else: intent = IntentType.TEXT
-
+        if not data or not isinstance(data, dict):
+            # Если JSON не найден вообще, считаем это обычным текстом (TEXT)
+            logger.warning("[Router] JSON не найден или не является объектом, откат к TEXT интенту")
             return RouterDecision(
-                intent=intent,
-                confidence=float(data.get("confidence", 0.9)),
-                reasoning=data.get("reasoning", cleaned[:200]),
-                requires_tools=data.get("requires_tools", []),
-                pure_user_query=data.get("pure_user_query", ""),
+                intent=IntentType.TEXT,
+                confidence=0.5,
+                reasoning="JSON not found in response, defaulting to TEXT",
+                requires_tools=[],
+                pure_user_query=raw[:200],
             )
-        except (KeyError, json.JSONDecodeError, ValueError) as exc:
-            raise ValueError(f"Некорректный JSON: {exc}")
+
+        # Маппинг интента
+        intent_raw = str(data.get("intent", "TEXT")).upper().strip()
+        if "GENERATE_PRESENTATION" in intent_raw: intent = IntentType.GENERATE_PRESENTATION
+        elif "GENERATE_IMAGE" in intent_raw: intent = IntentType.GENERATE_IMAGE
+        elif "IMAGE" in intent_raw: intent = IntentType.IMAGE
+        elif "FILE" in intent_raw: intent = IntentType.FILE_ANALYSIS
+        else: intent = IntentType.TEXT
+
+        return RouterDecision(
+            intent=intent,
+            confidence=float(data.get("confidence", 0.9)),
+            reasoning=data.get("reasoning", str(data)[:200]),
+            requires_tools=data.get("requires_tools", []),
+            pure_user_query=data.get("pure_user_query", ""),
+        )
 
     @staticmethod
     def _clean_query(text: str) -> str:

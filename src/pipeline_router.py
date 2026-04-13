@@ -54,9 +54,41 @@ class Pipe:
         AUDIO_MODEL: str = "whisper-medium"
 
     def __init__(self):
+        self.type = "manifold"
+        self.id = "mws_router"
+        self.name = "‎" # Используем невидимый символ (Left-to-Right Mark), чтобы убрать префикс
         self.valves = self.Valves()
-        self.name = "MWS Pipeline Router"
         self._store = None
+
+    def pipes(self):
+        """Возвращает список доступных моделей с разделением на категории."""
+        # Используем специальный символ '　' (идеографический пробел) для более широкого отступа
+        return [
+            {"id": "smart-router", "name": "✨ Умный помощник (Авто-выбор)"},
+            
+            {"id": "header-daily", "name": "［ ━━━━━━━━━━ 🚀 ПОВСЕДНЕВНЫЕ ━━━━━━━━━━ ］"},
+            {"id": "llama-3.1-8b-instruct", "name": "　　🚀 llama-3.1-8b"},
+            {"id": "mws-gpt-alpha", "name": "　　🚀 mws-gpt-alpha"},
+            {"id": "gpt-oss-20b", "name": "　　🚀 gpt-oss-20b"},
+            {"id": "T-pro-it-1.0", "name": "　　🚀 T-pro-it-1.0"},
+            
+            {"id": "header-reasoning", "name": "［ ━━━━━━━━━━ 🧠 РАЗМЫШЛЕНИЯ ━━━━━━━━━━ ］"},
+            {"id": "deepseek-r1-distill-qwen-32b", "name": "　　🧠 deepseek-r1-32b"},
+            {"id": "QwQ-32B", "name": "　　🧠 QwQ-32B"},
+            {"id": "kimi-k2-instruct", "name": "　　🧠 kimi-k2-instruct"},
+            {"id": "gemma-3-27b-it", "name": "　　🧠 gemma-3-27b-it"},
+            
+            {"id": "header-coding", "name": "［ ━━━━━━━━━━ 💻 РАЗРАБОТКА ━━━━━━━━━━ ］"},
+            {"id": "qwen3-coder-480b-a35b", "name": "　　💻 qwen3-coder-480b"},
+            {"id": "qwen3-32b", "name": "　　💻 qwen3-32b"},
+            
+            {"id": "header-flagship", "name": "［ ━━━━━━━━━━ 👑 ФЛАГМАНЫ ━━━━━━━━━━ ］"},
+            {"id": "qwen2.5-72b-instruct", "name": "　　👑 qwen2.5-72b"},
+            {"id": "llama-3.3-70b-instruct", "name": "　　👑 llama-3.3-70b"},
+            {"id": "gpt-oss-120b", "name": "　　👑 gpt-oss-120b"},
+            {"id": "Qwen3-235B-A22B-Instruct-2507-FP8", "name": "　　👑 Qwen3-235B"},
+            {"id": "glm-4.6-357b", "name": "　　👑 glm-4.6-357b"},
+        ]
 
     def _extract_text(self, content: Any) -> str:
         """Извлечение чистого текста из сообщений разных форматов."""
@@ -149,7 +181,9 @@ class Pipe:
                     )
                     resp.raise_for_status()
                     result = resp.json()
-                    return result.get("text", "")
+                    text = result.get("text", "")
+                    print(f"[Pipeline ASR] Текст получен (длина: {len(text)}): {text[:100]}...{text[-100:] if len(text) > 100 else ''}")
+                    return text
         except Exception as e:
             print(f"[Pipeline ASR] Ошибка транскрибации: {e}")
             return None
@@ -287,8 +321,35 @@ class Pipe:
                 yield "Ошибка: не удалось распознать сообщения"
                 return
 
+            # ── Обработка выбранной модели из списка ──────────────────
+            selected_model_id = body.get("model", "")
+            
+            # Модель в Open WebUI приходит как 'func_id.model_id' (напр. 'test2.qwen2.5')
+            # Самый надежный способ: проверить, нет ли в строке ID одной из наших моделей
+            known_ids = [m["id"] for m in self.pipes()]
+            
+            if selected_model_id not in known_ids:
+                # Если в ID есть точка, пробуем отрезать префикс и проверить, не станет ли ID известным
+                if "." in selected_model_id:
+                    parts = selected_model_id.split(".", 1)
+                    if parts[1] in known_ids:
+                        selected_model_id = parts[1]
+                    elif parts[0] in (self.id, "test", "test2"): # Запасной вариант для частых случаев
+                        selected_model_id = parts[1]
+            
+            selected_model_id = selected_model_id.strip()
+            
+            if selected_model_id.startswith("header-"):
+                yield f"⚠️ **Вы выбрали заголовок категории.**\n\nПожалуйста, откройте список моделей еще раз и выберите конкретную модель *под* строкой '{selected_model_id}'."
+                return
+
             settings = get_settings()
-            settings.model_general = self.valves.CHAT_MODEL
+            # Если выбрана конкретная модель (не 'smart-router'), используем её как основную
+            if selected_model_id and selected_model_id != "smart-router":
+                settings.model_general = selected_model_id
+            else:
+                settings.model_general = self.valves.CHAT_MODEL
+
             settings.model_vision = self.valves.VISION_MODEL
             settings.model_reasoning = self.valves.REASONING_MODEL
             settings.model_image_gen = self.valves.IMAGE_GEN_MODEL
