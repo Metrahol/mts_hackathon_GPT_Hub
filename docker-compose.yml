@@ -13,7 +13,7 @@ services:
     depends_on:
       - searxng
     ports:
-      - "8080:8080"
+      - "${PORT:-8080}:8080"
     volumes:
       - openwebui_data:/data/openwebui
       - chroma_data:/app/chroma_data
