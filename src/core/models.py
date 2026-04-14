@@ -116,11 +116,14 @@ class ChatRequest(BaseModel):
                 content = re.sub(r'### Context\n.*?(?=\n\n|\Z)', '', content, flags=re.DOTALL)
                 content = re.sub(r'### SYSTEM CONTEXT\n.*?(?=\n\n|\Z)', '', content, flags=re.DOTALL)
                 
-                # Транскрипцию удаляем ТОЛЬКО из старой истории. 
-                # Оставляем в ПОСЛЕДНЕМ сообщении или для Vision-задач.
+                # ТРАНСКРИБИРОВАННЫЙ ТЕКСТ: Оставляем только в последнем сообщении
                 if not is_last and intent != IntentType.IMAGE:
                     content = re.sub(r'\[ТРАНСКРИПЦИЯ.*?\].*?(?=\n\n|\Z)', '', content, flags=re.DOTALL)
                 
+                # BASE64 (КРИТИЧНО): Вырезаем все Base64 ссылки из истории, чтобы не убить контекстное окно
+                if not is_last:
+                    content = re.sub(r'data:[^;]+;base64,[^ \)\n\t]+', '[BASE64_DATA_REMOVED]', content)
+
                 content = content.strip()
                 if not content: content = "[Context hidden]"
             sanitized.append(Message(role=m.role, content=content))

@@ -14,6 +14,7 @@ src/storage/chroma_store.py
 from __future__ import annotations
 
 import os
+import asyncio
 from datetime import datetime
 from typing import Any, Optional
 
@@ -47,6 +48,7 @@ class ChromaMemoryStore:
             name=self._settings.memory_collection_name,
             metadata={"hnsw:space": "cosine"}, # Косинусное сходство для bge-m3
         )
+        self._lock = asyncio.Lock()
         logger.info(f"[ChromaStore] Загружена коллекция '{self._settings.memory_collection_name}' ({self._collection.count()} документов)")
 
     def count(self, user_id: str) -> int:
@@ -64,20 +66,21 @@ class ChromaMemoryStore:
         """Добавляет один факт."""
         self.upsert_facts_batch([fact], [embedding])
 
-    def upsert_facts_batch(self, facts: list[Fact], embeddings: list[list[float]]) -> None:
+    async def upsert_facts_batch(self, facts: list[Fact], embeddings: list[list[float]]) -> None:
         """
         Массовое добавление или обновление фактов в векторном хранилище.
         """
-        try:
-            self._collection.upsert(
-                ids=[f.id for f in facts],
-                embeddings=embeddings,
-                metadatas=[f.to_chroma_metadata() for f in facts],
-                documents=[f.content for f in facts],
-            )
-        except Exception as exc:
-            logger.error(f"[ChromaStore] Ошибка при массовом добавлении фактов: {exc}")
-            raise
+        async with self._lock:
+            try:
+                self._collection.upsert(
+                    ids=[f.id for f in facts],
+                    embeddings=embeddings,
+                    metadatas=[f.to_chroma_metadata() for f in facts],
+                    documents=[f.content for f in facts],
+                )
+            except Exception as exc:
+                logger.error(f"[ChromaStore] Ошибка при массовом добавлении фактов: {exc}")
+                raise
 
     def query_facts(
         self, 
@@ -136,10 +139,11 @@ class ChromaMemoryStore:
             logger.error(f"[ChromaStore] Ошибка при поиске: {exc}")
             return []
 
-    def delete_all_user_facts(self, user_id: str) -> None:
+    async def delete_all_user_facts(self, user_id: str) -> None:
         """Полная очистка памяти пользователя."""
-        try:
-            self._collection.delete(where={"user_id": user_id})
-            logger.info(f"[ChromaStore] Вся память удалена для user={user_id[:8]}")
-        except Exception as exc:
-            logger.error(f"[ChromaStore] Ошибка при удалении данных: {exc}")
+        async with self._lock:
+            try:
+                self._collection.delete(where={"user_id": user_id})
+                logger.info(f"[ChromaStore] Вся память удалена для user={user_id[:8]}")
+            except Exception as exc:
+                logger.error(f"[ChromaStore] Ошибка при удалении данных: {exc}")

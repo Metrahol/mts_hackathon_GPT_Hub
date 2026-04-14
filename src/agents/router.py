@@ -96,7 +96,7 @@ class IntentRouter:
                 if not clean_raw: # Если остался пустой ответ после удаления (или модель только "думала")
                      clean_raw = raw
                 
-                logger.info(f"[Router] Raw response: {clean_raw}")
+                logger.debug(f"[Router] Raw response: {clean_raw}")
                 decision = self._parse_response(raw)
                 return decision
 

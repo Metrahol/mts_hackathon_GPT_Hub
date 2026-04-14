@@ -28,19 +28,17 @@ Your goal is to extract atoms of knowledge about the USER from the dialogue.
 
 RULES:
 1. ONLY extract facts that the USER explicitly stated.
-2. ABSOLUTELY IGNORE any assumptions, guesses, guesses, or suggestions made by the Assistant.
+2. ABSOLUTELY IGNORE any assumptions, guesses, suggestions made by the Assistant.
 3. If the Assistant says "I see you like Python" and the User hasn't confirmed it yet, it is NOT a fact.
 4. Each fact must be a single self-contained atomic sentence.
 5. Facts must be durable (e.g., "User is a coder"), not ephemeral (e.g., "User just said hello").
-6. If no new information is provided- DO NOT record conversational filler or temporary questions.
+6. If no new information is provided - DO NOT record conversational filler.
+7. CRITICAL: Always extract facts in the language used by the USER (usually Russian or English).
 - If NO NEW FACTS are found, return exactly this: []
-- Your response MUST be a valid JSON list of objects.
+- Response MUST be a valid JSON list.
 
-Example of good response:
-[{"content": "User lives in Moscow", "category": "location"}]
-
-Example if nothing found:
-[]
+Example response:
+[{"content": "Пользователь живет в Москве", "category": "location"}]
 """
 
 
@@ -102,7 +100,6 @@ class FactExtractor:
                 )
 
             try:
-                # logger.info(f"[FactExtractor] Raw response: {raw}")
                 candidates = self._parse_facts(raw, user_id)
             except Exception as exc:
                 logger.error(f"[FactExtractor] Ошибка парсинга: {exc}")
@@ -154,10 +151,8 @@ class FactExtractor:
         if not final_facts_to_save:
             return []
 
-        # Шаг 3: Сохранение
-        await asyncio.to_thread(
-            self._store.upsert_facts_batch, final_facts_to_save, final_embeddings
-        )
+        # Шаг 3: Сохранение (теперь асинхронно с локом внутри)
+        await self._store.upsert_facts_batch(final_facts_to_save, final_embeddings)
         return final_facts_to_save
 
     def _parse_facts(self, raw: str, user_id: str) -> list[Fact]:
