@@ -12,7 +12,7 @@ class DocumentGenerator:
     
     @staticmethod
     def _clean_markdown_text(text: str) -> str:
-        """Агрессивно удаляет мусор Markdown и артефакты."""
+        """Sanitizes text by removing Markdown entities and artifacts."""
         if not text: return ""
         text = re.sub(r'\[(.*?)\]\(#.*?\)', r'\1', text)
         for char in ['⬇', '↓', '→', '←', '↔', '↕', '▶', '◀']:
@@ -123,7 +123,7 @@ class DocumentGenerator:
         font_size: int = 14
     ):
         """Парсит Markdown блоками с умной нумерацией."""
-        logger.info(f"Сборка документа: ЧЕРНЫЕ заголовки, УМНАЯ нумерация.")
+        logger.debug(f"[DocumentGenerator] Assembling document: noir headers, smart numbering.")
         doc = Document()
         style = doc.styles['Normal']
         style.font.name = font_name

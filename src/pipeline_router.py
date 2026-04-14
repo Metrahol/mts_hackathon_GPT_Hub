@@ -97,16 +97,19 @@ class Pipe:
         ]
 
     async def _transcribe_audio(self, url: str, path: str, model: str) -> str:
-        """Транскрибирует аудио с использованием кэша по URL."""
-        if url in self._transcript_cache:
-            logger.info(f"[Audio] Использую кэш для URL {url}")
-            return self._transcript_cache[url]
+        """Транскрибирует аудио с использованием кэша по имени файла."""
+        # Используем имя файла как ключ кэша (более стабильно чем URL в OpenWebUI)
+        cache_key = os.path.basename(path)
+        
+        if cache_key in self._transcript_cache:
+            logger.info(f"[Audio] Использую кэш для файла {cache_key}")
+            return self._transcript_cache[cache_key]
 
-        logger.info(f"[Audio] Начинаю новую транскрипцию для {url}")
+        logger.info(f"[Audio] Начинаю новую транскрипцию для {cache_key}")
         client = MWSClient()
         text = await client.transcribe(path, model)
         if text:
-            self._transcript_cache[url] = text
+            self._transcript_cache[cache_key] = text
         return text
 
     def _extract_text(self, content: Any) -> str:
@@ -277,7 +280,7 @@ class Pipe:
             body_files = body.get("files", []) or []
             
             url_to_file = await self._download_attachments(messages, body_files=body_files)
-            logger.info(f"[Router] Total unique files found: {len(url_to_file)}")
+            logger.debug(f"[Router] Attachments discovered: {len(url_to_file)}")
             downloaded_paths = [f["path"] for f in url_to_file.values()]
 
             conversation: List[Message] = []
@@ -361,11 +364,12 @@ class Pipe:
                         # Из вложений (если еще не добавлены)
                         for a in unique_current_files:
                             url = a.get("url")
+                            # Проверяем, нет ли уже этой картинки в блоках (по URL или по совпадению)
                             if any(isinstance(b, dict) and b.get("image_url", {}).get("url") == url for b in content_blocks):
                                 continue
                             f = url_to_file.get(url)
                             if f and f.get("mime", "").startswith("image/"):
-                                yield f"🖼️ *Обрабатываю изображение '{f.get('name')}'...*\n\n"
+                                # logger.info(f"[Router] Обнаружена картинка во вложениях: {f.get('name')}")
                                 async with aiofiles.open(f["path"], "rb") as fp:
                                     file_bytes = await fp.read()
                                 b64 = base64.b64encode(file_bytes).decode()

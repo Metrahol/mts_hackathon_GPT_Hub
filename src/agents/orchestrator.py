@@ -50,6 +50,7 @@ from src.core.models import (
 from src.core.mws_client import MWSClient
 from src.storage.chroma_store import ChromaMemoryStore
 from src.core.utils import parse_json_robust
+from src.utils.hosting import MultiHostUploader
 
 _settings = get_settings()
 
@@ -265,9 +266,15 @@ class WorkspaceOrchestrator:
                 links = await self._perform_presentation_generation(ctx, __event_emitter__=__event_emitter__)
                 
                 msg = "✅ **Презентация успешно создана!**\n\n"
-                msg += f"[📥 Скачать PPTX]({links['pptx']})"
+                msg += f"[📥 СКАЧАТЬ PPTX]({links['pptx']})"
                 if links.get("pdf"):
-                    msg += f" | [📥 Скачать PDF]({links['pdf']})"
+                    msg += f" | [📥 СКАЧАТЬ PDF]({links['pdf']})"
+                
+                # Показываем подсказку, если ХОТЯ БЫ ОДИН файл в Base64
+                all_results = links.get("_results", [])
+                if any(r.get("is_base64") for r in all_results):
+                    msg += MultiHostUploader.get_ux_tip({"is_base64": True})
+                
                 msg += "\n\n---\n*💡 Подсказка: Вы можете попросить сделать презентацию в стиле: dark (темный), minimalism (минимум деталей), future (футуристичный) или colorful (яркий).*"
                 
                 yield msg
@@ -286,9 +293,15 @@ class WorkspaceOrchestrator:
                 links = await self._perform_document_generation(ctx, __event_emitter__=__event_emitter__)
                 
                 msg = "✅ **Документ успешно создан!**\n\n"
-                msg += f"[📥 Скачать DOCX]({links['docx']})"
+                msg += f"[📥 СКАЧАТЬ DOCX]({links['docx']})"
                 if links.get("pdf"):
-                    msg += f" | [📥 Скачать PDF]({links['pdf']})"
+                    msg += f" | [📥 СКАЧАТЬ PDF]({links['pdf']})"
+                
+                # Показываем подсказку, если ХОТЯ БЫ ОДИН файл в Base64
+                all_results = links.get("_results", [])
+                if any(r.get("is_base64") for r in all_results):
+                    msg += MultiHostUploader.get_ux_tip({"is_base64": True})
+                
                 msg += f"\n\n*Шрифт: {links['style']['font']}, Размер: {links['style']['size']}pt*"
                 
                 yield msg
@@ -330,9 +343,9 @@ class WorkspaceOrchestrator:
                 # Собираем заново: ОДИН текстовый блок в начале + Изображения в конце
                 if merged_text:
                     text_content = "\n\n".join(merged_text)
-                    # ХАК ДЛЯ ХАКАТОНА: Если есть и картинка, и транскрипция, даем жесткую команду модели
+                    # [SYSTEM RULE]: Handle concurrent image and audio context integration
                     if image_blocks:
-                        text_content += "\n\n[СИСТЕМНОЕ ПРАВИЛО]: Пользователь отправил ИЗОБРАЖЕНИЕ и АУДИО (текст выше). Твоя задача — внимательно изучить картинку и ответить на текстовый запрос с учетом того, что изображено на фото!"
+                        text_content += "\n\n[SYSTEM RULE]: Пользователь отправил ИЗОБРАЖЕНИЕ и АУДИО (текст выше). Твоя задача — внимательно изучить картинку и ответить на текстовый запрос с учетом того, что изображено на фото!"
                     
                     new_content.append({"type": "text", "text": text_content})
                 
@@ -353,12 +366,12 @@ class WorkspaceOrchestrator:
         # Выбор модели для стриминга (восстановлено: всегда используем Vision для картинок)
         target_model = _settings.model_vision if request.has_images else _settings.model_general
         
-        # ЛОГИРОВАНИЕ ФИНАЛЬНОГО ПРОМПТА (как просил пользователь)
-        logger.info(f"--- [LLM PROMPT START] ---")
-        logger.info(f"Model: {target_model}")
+        # ЛОГИРОВАНИЕ ФИНАЛЬНОГО ПРОМПТА (DEBUG уровень)
+        logger.debug(f"--- [LLM PROMPT START] ---")
+        logger.debug(f"Model: {target_model}")
         for i, m in enumerate(messages_for_llm):
-            logger.info(f"Message {i} [{m.role}]: {str(m.content)[:500]}...")
-        logger.info(f"--- [LLM PROMPT END] ---")
+            logger.debug(f"Message {i} [{m.role}]: {str(m.content)[:500]}...")
+        logger.debug(f"--- [LLM PROMPT END] ---")
 
         full_reply_parts: list[str] = []
         try:
@@ -456,7 +469,7 @@ class WorkspaceOrchestrator:
                 parsed = parse_json_robust(raw_content)
                 
                 final_topic = parsed.get("topic", ctx.decision.pure_user_query)
-                logger.info(f"[Orchestrator] PPTX Topic Resolved: '{final_topic}'")
+                logger.debug(f"[Orchestrator] PPTX Topic Resolved: '{final_topic}'")
                 return parsed
             except Exception as e:
                 logger.error(f"❌ Ошибка Роутера: {repr(e)}")
@@ -496,7 +509,7 @@ class WorkspaceOrchestrator:
                 parsed = parse_json_robust(raw_content)
                 
                 final_topic = parsed.get("topic", ctx.decision.pure_user_query)
-                logger.info(f"[Orchestrator] DOC Topic Resolved: '{final_topic}'")
+                logger.debug(f"[Orchestrator] DOC Topic Resolved: '{final_topic}'")
                 return parsed or {"topic": ctx.decision.pure_user_query, "font": "Times New Roman", "size": 14}
             except Exception as e:
                 logger.error(f"❌ Ошибка парсинга документа: {repr(e)}")
@@ -523,7 +536,7 @@ class WorkspaceOrchestrator:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
                 raw_content = resp.json()["choices"][0]["message"]["content"]
-                logger.info(f"[Orchestrator] Raw skeleton: {raw_content}")
+                logger.debug(f"[Orchestrator] Raw skeleton: {raw_content}")
                 parsed = parse_json_robust(raw_content)
                 if not parsed or not isinstance(parsed, dict):
                     raise ValueError("Failed to parse skeleton JSON")
@@ -555,7 +568,7 @@ class WorkspaceOrchestrator:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
                 raw_content = resp.json()["choices"][0]["message"]["content"]
-                logger.info(f"[Orchestrator] Raw slide content ({title}): {raw_content}")
+                logger.debug(f"[Orchestrator] Raw slide content ({title}): {raw_content}")
                 parsed = parse_json_robust(raw_content)
                 if not parsed or not isinstance(parsed, dict):
                     raise ValueError("Failed to parse slide content JSON")
@@ -833,51 +846,31 @@ class WorkspaceOrchestrator:
         
         links = {"pptx": "", "pdf": ""}
         
-        # Используем временную директорию для конвертации
         with tempfile.TemporaryDirectory() as tmp_dir:
             pptx_path = os.path.join(tmp_dir, "presentation.pptx")
             prs.save(pptx_path)
             
-            # Конвертируем в PDF
-            pdf_path = await self._convert_pptx_to_pdf(pptx_path)
-            
-            await update_status("☁️ Загружаю файлы в облако...")
-            
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                # Загружаем PPTX (Возврат к TmpFiles с ретраями)
-                for attempt in range(3):
-                    try:
-                        with open(pptx_path, "rb") as f:
-                            files = {'file': ('presentation.pptx', f.read(), 'application/vnd.openxmlformats-officedocument.presentationml.presentation')}
-                            resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files, timeout=60.0)
-                            if resp.status_code == 200:
-                                res_json = resp.json()
-                                if res_json.get('status') == 'success':
-                                    links["pptx"] = res_json['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
-                                    logger.info(f"PPTX uploaded to TmpFiles: {links['pptx']}")
-                                    break
-                            logger.warning(f"PPTX upload attempt {attempt+1} failed: {resp.status_code} {resp.text}")
-                    except Exception as e:
-                        logger.error(f"PPTX upload error: {e}")
-                    await asyncio.sleep(1)
+            # Конвертируем в PDF (опционально)
+            pdf_path = None
+            try:
+                pdf_path = await self._convert_pptx_to_pdf(pptx_path)
+            except Exception as e:
+                logger.warning(f"⚠️ PDF conversion skipped or failed: {e}")
 
-                # Загружаем PDF (Возврат к TmpFiles с ретраями)
-                if pdf_path and os.path.exists(pdf_path):
-                    for attempt in range(3):
-                        try:
-                            with open(pdf_path, "rb") as f:
-                                files = {'file': ('presentation.pdf', f.read(), 'application/pdf')}
-                                resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files, timeout=60.0)
-                                if resp.status_code == 200:
-                                    res_json = resp.json()
-                                    if res_json.get('status') == 'success':
-                                        links["pdf"] = res_json['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
-                                        logger.info(f"PDF uploaded to TmpFiles: {links['pdf']}")
-                                        break
-                                logger.warning(f"PDF upload attempt {attempt+1} failed: {resp.status_code} {resp.text}")
-                        except Exception as e:
-                            logger.error(f"PDF upload error: {e}")
-                        await asyncio.sleep(1)
+            await update_status("☁️ Загружаю файлы...")
+            
+            # Загружаем PPTX
+            res_pptx = await MultiHostUploader.upload(pptx_path, "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+            links["pptx"] = res_pptx["url"]
+            upload_results = [res_pptx]
+
+            # Загружаем PDF
+            if pdf_path and os.path.exists(pdf_path):
+                res_pdf = await MultiHostUploader.upload(pdf_path, "application/pdf")
+                links["pdf"] = res_pdf["url"]
+                upload_results.append(res_pdf)
+            
+            links["_results"] = upload_results
 
             # Если облако недоступно для обоих, делаем fallback на Base64 для PPTX
             if not links["pptx"]:
@@ -885,7 +878,7 @@ class WorkspaceOrchestrator:
                     b64 = base64.b64encode(f.read()).decode()
                     links["pptx"] = f"data:application/vnd.openxmlformats-officedocument.presentationml.presentation;base64,{b64}"
 
-        await update_status("✅ Презентация полностью готова!", done=True)
+        await update_status("✅ Презентация полностью готова! (Совет: используйте 'Дизайн' в PowerPoint для улучшения оформления)", done=True)
         return links
 
     async def _doc_generate_plan(self, topic: str, settings, headers: dict) -> dict:
@@ -1022,38 +1015,34 @@ class WorkspaceOrchestrator:
         # 4. Сборка файлов
         await update_status("📄 Собираю финальный документ...")
 
-        # 3. Создание DOCX и PDF
         links = {"docx": "", "pdf": "", "style": {"font": font_name, "size": font_size}}
         
         with tempfile.TemporaryDirectory() as tmp_dir:
             docx_path = os.path.join(tmp_dir, "document.docx")
             await DocumentGenerator.create_docx_from_markdown(full_markdown, docx_path, font_name=font_name, font_size=font_size)
             
-            pdf_path = await self._convert_docx_to_pdf(docx_path)
-            
-            await update_status("☁️ Загружаю в облако...")
-            
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                # Загрузка DOCX
-                try:
-                    with open(docx_path, "rb") as f:
-                        files = {'file': ('document.docx', f.read(), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')}
-                        resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files)
-                        if resp.status_code == 200 and resp.json().get('status') == 'success':
-                            links["docx"] = resp.json()['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
-                except Exception as e: logger.error(f"Doc upload error: {e}")
+            # Конвертируем в PDF (опционально)
+            pdf_path = None
+            try:
+                pdf_path = await self._convert_docx_to_pdf(docx_path)
+            except Exception as e:
+                logger.warning(f"⚠️ DOCX to PDF conversion skipped or failed: {e}")
 
-                # Загрузка PDF
-                if pdf_path and os.path.exists(pdf_path):
-                    try:
-                        with open(pdf_path, "rb") as f:
-                            files = {'file': ('document.pdf', f.read(), 'application/pdf')}
-                            resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files)
-                            if resp.status_code == 200 and resp.json().get('status') == 'success':
-                                links["pdf"] = resp.json()['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
-                    except Exception as e: logger.error(f"PDF upload error: {e}")
+            await update_status("☁️ Загружаю файлы...")
+            
+            # Загрузка DOCX
+            res_docx = await MultiHostUploader.upload(docx_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            links["docx"] = res_docx["url"]
+            upload_results = [res_docx]
 
-            # Fallback на base64 для DOCX если не загрузилось
+            # Загрузка PDF
+            if pdf_path and os.path.exists(pdf_path):
+                res_pdf = await MultiHostUploader.upload(pdf_path, "application/pdf")
+                links["pdf"] = res_pdf["url"]
+                upload_results.append(res_pdf)
+            
+            links["_results"] = upload_results
+            
             if not links["docx"]:
                 with open(docx_path, "rb") as f:
                     b64 = base64.b64encode(f.read()).decode()
