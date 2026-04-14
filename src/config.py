@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     model_audio: str = Field(default="whisper-medium")
     model_embedding: str = Field(default="bge-m3")
 
+    # ── SearXNG (веб-поиск) ─────────────────────────────────
+    searxng_base_url: str = Field(default="http://localhost:8888")
+
     # ── Хранилище (ChromaDB) ─────────────────────────────────
     chroma_persist_directory: str = Field(default="chroma_data")
     memory_collection_name: str = Field(default="user_memory")

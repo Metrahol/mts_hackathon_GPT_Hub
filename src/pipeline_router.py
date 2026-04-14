@@ -359,7 +359,7 @@ class Pipe:
                 user_id=user_id,
                 session_id=session_id,
                 messages=conversation,
-                metadata={},
+                metadata=body.get("metadata", {}) or {},
             )
 
             async with MWSClient() as client:

@@ -22,11 +22,16 @@ from pydantic import BaseModel, Field
 
 class IntentType(str, Enum):
     """Высокоуровневая классификация запроса пользователя."""
-    TEXT = "TEXT"               # Обычная генерация текста / вопросы
-    IMAGE = "IMAGE"             # Генерация или редактирование изображений
-    FILE_ANALYSIS = "FILE_ANALYSIS"  # Анализ прикрепленного документа
-    GENERATE_IMAGE = "GENERATE_IMAGE"
-    GENERATE_PRESENTATION = "GENERATE_PRESENTATION"
+    TEXT = "TEXT"                               # Обычная генерация текста / вопросы
+    IMAGE = "IMAGE"                             # Анализ изображения (VLM)
+    FILE_ANALYSIS = "FILE_ANALYSIS"             # Анализ прикрепленного документа
+    GENERATE_IMAGE = "GENERATE_IMAGE"           # Генерация нового изображения
+    GENERATE_PRESENTATION = "GENERATE_PRESENTATION"  # Генерация PPTX
+    WEB_SEARCH = "WEB_SEARCH"                   # Поиск в интернете через SearXNG
+    WEB_PARSE = "WEB_PARSE"                     # Парсинг содержимого URL из сообщения
+
+
+    DEEP_RESEARCH = "DEEP_RESEARCH"             # РњРЅРѕРіРѕС€Р°РіРѕРІРѕРµ РёСЃСЃР»РµРґРѕРІР°РЅРёРµ СЃ РїРѕРёСЃРєРѕРј Рё С‡С‚РµРЅРёРµРј РёСЃС‚РѕС‡РЅРёРєРѕРІ
 
 
 class RouterDecision(BaseModel):

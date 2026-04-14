@@ -1,0 +1,9 @@
+/* Убираем старый hero-блок модели над чатом */
+#chat-pane img[src*="/api/v1/models/model/profile/image?id="] {
+    display: none !important;
+  }
+  
+  #chat-pane .text-3xl.\@sm\:text-3xl.line-clamp-1.flex.items-center {
+    display: none !important;
+  }
+  

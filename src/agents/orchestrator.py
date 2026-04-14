@@ -186,7 +186,62 @@ class WorkspaceOrchestrator:
         ctx = await self._prepare_context(request)
         user_message = ctx.decision.pure_user_query
 
+        # === ПЕРЕХВАТ WEB_PARSE (парсинг URL из сообщения) ===
+        if ctx.decision.intent == IntentType.WEB_PARSE:
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "🌐 Загружаю страницу...", "done": False}})
+            # tool_context уже заполнен в _execute_tools
+            # Формируем ответ через LLM с контекстом страницы
+            if ctx.tool_context:
+                system_prompt = self._build_system_prompt(ctx)
+                messages_for_llm = self._assemble_messages(system_prompt, request.messages, ctx.tool_context)
+                target_model = _settings.model_general
+                if __event_emitter__:
+                    await __event_emitter__({"type": "status", "data": {"description": "✅ Страница загружена, анализирую...", "done": True}})
+                async for chunk in self._client.chat_stream(
+                    messages=messages_for_llm,
+                    model=target_model,
+                    intent=ctx.decision.intent,
+                ):
+                    yield chunk
+                return
+            # Fallback: если парсинг не удался, идём в обычный TEXT
+            ctx.decision.intent = IntentType.TEXT
+
+        # === ПЕРЕХВАТ WEB_SEARCH (поиск через SearXNG) ===
+        if ctx.decision.intent == IntentType.WEB_SEARCH:
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "🔍 Ищу в интернете...", "done": False}})
+            # tool_context заполнен в _execute_tools
+            system_prompt = self._build_system_prompt(ctx)
+            messages_for_llm = self._assemble_messages(system_prompt, request.messages, ctx.tool_context)
+            target_model = _settings.model_general
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "✅ Результаты найдены, формирую ответ...", "done": True}})
+            async for chunk in self._client.chat_stream(
+                messages=messages_for_llm,
+                model=target_model,
+                intent=ctx.decision.intent,
+            ):
+                yield chunk
+            return
+
         # === ПЕРЕХВАТ ГЕНЕРАЦИИ ИЗОБРАЖЕНИЙ ===
+        if ctx.decision.intent == IntentType.DEEP_RESEARCH:
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "🧠 Провожу deep research: ищу источники и собираю обзор...", "done": False}})
+            system_prompt = self._build_system_prompt(ctx)
+            messages_for_llm = self._assemble_messages(system_prompt, request.messages, ctx.tool_context)
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "✅ Источники обработаны, синтезирую выводы...", "done": True}})
+            async for chunk in self._client.chat_stream(
+                messages=messages_for_llm,
+                model=_settings.model_reasoning,
+                intent=ctx.decision.intent,
+            ):
+                yield chunk
+            return
+
         if ctx.decision.intent == IntentType.GENERATE_IMAGE:
             yield "🎨 *Рисую изображение, подождите пару секунд...*\n\n"
             try:
@@ -387,6 +442,16 @@ class WorkspaceOrchestrator:
             except Exception as e:
                 logger.error(f"❌ Ошибка картинки: {e}")
                 raise ValueError("No base64 data in response")
+
+        if (
+            ctx.decision.intent == IntentType.DEEP_RESEARCH
+            or "deep_research" in ctx.decision.requires_tools
+        ):
+            query = search_query or ctx.decision.pure_user_query
+            logger.info(f"[Orchestrator] DEEP_RESEARCH → '{query}'")
+            ctx.tool_context = await self._run_deep_research(query)
+            ctx.tools_used.extend(["deep_research", "web_search", "web_parse"])
+            return
 
     @staticmethod
     def _convert_windows_sync(input_path: str, output_path: str):
@@ -647,6 +712,11 @@ class WorkspaceOrchestrator:
             decision.intent = IntentType.IMAGE
 
         # Шаг 4: Выполнение инструментов
+        if request.metadata.get("deep_research_mode"):
+            decision.intent = IntentType.DEEP_RESEARCH
+            if "deep_research" not in decision.requires_tools:
+                decision.requires_tools.append("deep_research")
+
         ctx = _RequestContext(
             memory_ctx=memory_ctx,
             decision=decision,
@@ -660,12 +730,122 @@ class WorkspaceOrchestrator:
         """
         Запуск инструментов на основе решения роутера.
         """
-        # Веб-поиск удален по требованию пользователя
-        
+        from src.tools.web_search import search_web
+        from src.tools.web_parse import parse_url, extract_first_url
+
+        # ── WEB_PARSE: парсинг страницы по URL ───────────────
+        if ctx.decision.intent == IntentType.WEB_PARSE:
+            url = extract_first_url(search_query)
+            if url:
+                logger.info(f"[Orchestrator] WEB_PARSE → {url}")
+                result = await parse_url(url)
+                ctx.tool_context = result
+                ctx.tools_used.append("web_parse")
+            else:
+                logger.warning("[Orchestrator] WEB_PARSE: URL не найден в запросе")
+                ctx.decision.intent = IntentType.TEXT
+            return
+
+        # ── WEB_SEARCH: поиск через SearXNG ──────────────────
+        if ctx.decision.intent == IntentType.WEB_SEARCH:
+            # Используем оригинальный запрос пользователя (не переведённый LLM-роутером),
+            # чтобы поиск шёл на языке пользователя (русский → русские результаты)
+            query = search_query or ctx.decision.pure_user_query
+            logger.info(f"[Orchestrator] WEB_SEARCH → '{query}'")
+            result = await search_web(
+                query=query,
+                searxng_base_url=_settings.searxng_base_url,
+            )
+            ctx.tool_context = result
+            ctx.tools_used.append("web_search")
+            return
+
         if "deep_research" in ctx.decision.requires_tools:
             logger.info("[Orchestrator] Запрошено глубокое исследование (не реализовано)")
 
     # ── Приватные помощники ──────────────────────────────────
+
+        if (
+            ctx.decision.intent == IntentType.DEEP_RESEARCH
+            or "deep_research" in ctx.decision.requires_tools
+        ):
+            query = search_query or ctx.decision.pure_user_query
+            logger.info(f"[Orchestrator] DEEP_RESEARCH → '{query}'")
+            ctx.tool_context = await self._run_deep_research(query)
+            ctx.tools_used.extend(["deep_research", "web_search", "web_parse"])
+            return
+
+    async def _run_deep_research(self, query: str) -> str:
+        """
+        Multi-step research flow:
+        1. Run several focused web searches.
+        2. Extract top URLs from those results.
+        3. Parse a few best pages.
+        4. Return a compact research bundle for the final synthesis model.
+        """
+        from src.tools.web_parse import extract_urls, parse_url
+        from src.tools.web_search import search_web
+
+        search_blocks: list[str] = []
+        parsed_blocks: list[str] = []
+        seen_urls: set[str] = set()
+
+        for search_variant in self._build_research_queries(query):
+            result = await search_web(
+                query=search_variant,
+                searxng_base_url=_settings.searxng_base_url,
+                num_results=5,
+            )
+            search_blocks.append(f"## Search Query: {search_variant}\n{result}")
+
+            for url in extract_urls(result):
+                if len(seen_urls) >= 3:
+                    break
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                page_content = await parse_url(url)
+                parsed_blocks.append(f"## Parsed Source: {url}\n{page_content}")
+
+            if len(seen_urls) >= 3:
+                break
+
+        bundle_parts = [
+            f"# Deep Research Bundle\n\nPrimary question: {query}",
+            "\n\n".join(search_blocks) if search_blocks else "No search results collected.",
+        ]
+        if parsed_blocks:
+            bundle_parts.append("\n\n".join(parsed_blocks))
+
+        return "\n\n".join(bundle_parts)
+
+    @staticmethod
+    def _build_research_queries(query: str) -> list[str]:
+        """Generate a few deterministic query variants without asking another model."""
+        normalized = (query or "").strip()
+        if not normalized:
+            return []
+
+        lower = normalized.lower()
+        if any("а" <= ch <= "я" or ch == "ё" for ch in lower):
+            suffixes = [
+                "",
+                " обзор источники",
+                " сравнение мнения экспертов",
+            ]
+        else:
+            suffixes = [
+                "",
+                " overview sources",
+                " comparison expert analysis",
+            ]
+
+        queries: list[str] = []
+        for suffix in suffixes:
+            candidate = f"{normalized}{suffix}".strip()
+            if candidate not in queries:
+                queries.append(candidate)
+        return queries
 
     @staticmethod
     def _is_internal_task(user_message: str) -> bool:
@@ -682,12 +862,42 @@ class WorkspaceOrchestrator:
         ]
 
         if ctx.tool_context or ctx.decision.intent == IntentType.FILE_ANALYSIS:
-            parts.append(
-                "\n\n[FILE GUIDELINES]\n"
-                "1. You have been provided with source data or file content below. USE IT.\n"
-                f"2. You MUST extract the exact value corresponding to TODAY'S DATE ({ctx.current_date_str}).\n"
-                "3. CRITICAL: If the provided document/context DOES NOT contain the answer, answer seamlessly using your internal knowledge. DO NOT say 'I did not find this in the context'."
-            )
+            if ctx.decision.intent == IntentType.WEB_SEARCH:
+                parts.append(
+                    "\n\n[WEB SEARCH RESULTS GUIDELINES]\n"
+                    "1. Fresh web search results are provided below in the SOURCE DATA block. USE THEM as your PRIMARY source.\n"
+                    "2. Extract specific facts, numbers, dates directly from the results — do NOT make up values.\n"
+                    "3. If results contain the answer, give it directly and concisely.\n"
+                    "4. If results are incomplete, say what you found and supplement carefully.\n"
+                    "5. Do NOT say phrases like 'I cannot access the internet' — you have the results already.\n"
+                    "6. Always respond in the user's language (Russian if user wrote in Russian)."
+                )
+            elif ctx.decision.intent == IntentType.DEEP_RESEARCH:
+                parts.append(
+                    "\n\n[DEEP RESEARCH GUIDELINES]\n"
+                    "1. A multi-source research bundle is provided below in the SOURCE DATA block. USE IT as your PRIMARY source.\n"
+                    "2. Synthesize the findings across sources instead of repeating each source separately.\n"
+                    "3. Highlight agreements, disagreements, caveats, and uncertainty where relevant.\n"
+                    "4. Prefer specific dates, numbers, names, and cited sources from the provided data.\n"
+                    "5. Structure the answer like a concise research brief, not a casual chat reply.\n"
+                    "6. Do NOT say you cannot browse вЂ” the research data is already provided.\n"
+                    "7. Always respond in the user's language."
+                )
+            elif ctx.decision.intent == IntentType.WEB_PARSE:
+                parts.append(
+                    "\n\n[WEB PAGE CONTENT GUIDELINES]\n"
+                    "1. You have been provided with the content of a web page the user shared.\n"
+                    "2. Answer the user's question based on this content.\n"
+                    "3. If the page content does not answer the question, say so and use your knowledge.\n"
+                    "4. Always respond in the user's language."
+                )
+            else:
+                parts.append(
+                    "\n\n[FILE GUIDELINES]\n"
+                    "1. You have been provided with source data or file content below. USE IT.\n"
+                    f"2. You MUST extract the exact value corresponding to TODAY'S DATE ({ctx.current_date_str}).\n"
+                    "3. CRITICAL: If the provided document/context DOES NOT contain the answer, answer seamlessly using your internal knowledge. DO NOT say 'I did not find this in the context'."
+                )
 
         memory_block = ctx.memory_ctx.to_system_prompt_block()
         if memory_block:
