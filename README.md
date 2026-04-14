@@ -1,93 +1,160 @@
-# template
+# MWS Intelligent AI Workspace
 
-Template for task: Репозиторий для работы
+> **Hackathon project** — Полнофункциональный интеллектуальный ассистент на базе MWS GPT с веб-интерфейсом, долгосрочной памятью, веб-поиском и генерацией контента.
 
-## Getting started
+---
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+## 🏗 Структура проекта
 
 ```
-cd existing_repo
-git remote add origin https://git.truetecharena.ru/tta/true-tech-hack2026-gpthub/template.git
-git branch -M main
-git push -uf origin main
+src/
+├── config.py               # Типизированные настройки из .env (pydantic-settings)
+├── logger.py               # Глобальный логгер (Loguru)
+│
+├── core/                   # ── Ядро ──
+│   ├── models.py           # Pydantic-модели: интенты, сообщения, факты, ответы
+│   └── mws_client.py       # Клиент MWS GPT: чат, стриминг, эмбеддинги
+│
+├── agents/                 # ── AI-агенты ──
+│   ├── router.py           # Роутер интентов (17+ типов запросов)
+│   ├── memory_agent.py     # Долгосрочная память (FactExtractor + ContextInjector)
+│   └── orchestrator.py     # Главный оркестратор: собирает всё вместе
+│
+├── storage/
+│   └── chroma_store.py     # ChromaDB — векторное хранилище памяти
+│
+├── tools/                  # ── Инструменты ──
+│   ├── web_search.py       # Веб-поиск через SearXNG
+│   ├── page_reader.py      # Чтение и парсинг веб-страниц
+│   └── deep_research.py    # Многошаговое глубокое исследование
+│
+└── pipeline_router.py      # Адаптер для OpenWebUI (точка входа в продакшене)
+
+ui/
+└── openwebui/
+    └── loader.js           # UI overlay: редизайн интерфейса, Deep Research кнопка
+
+searxng/
+└── settings.yml            # Конфиг self-hosted поисковика (Google/Bing/DDG/Yandex)
+
+run_webui.py                # Запуск с авто-настройкой окружения и Docker-совместимостью
+docker-compose.yml          # Docker: app + SearXNG
+Dockerfile                  # Образ приложения
 ```
 
-## Integrate with your tools
+---
 
-- [ ] [Set up project integrations](https://git.truetecharena.ru/tta/true-tech-hack2026-gpthub/template/-/settings/integrations)
+## 🚀 Быстрый старт
 
-## Collaborate with your team
+### Вариант 1 — Docker (рекомендуется)
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+```bash
+# 1. Скопируй .env.example → .env и вставь ключ
+cp .env.example .env
 
-## Test and Deploy
+# 2. Собери и запусти
+docker compose up --build
+```
 
-Use the built-in continuous integration in GitLab.
+Открывай `http://localhost:8080` — OpenWebUI поднимется автоматически.
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+### Вариант 2 — Локально
 
-***
+```bash
+python -m venv .venv
+.venv\Scripts\activate       # Windows
+source .venv/bin/activate    # Linux/macOS
+pip install -r requirements.txt
+```
 
-# Editing this README
+```bash
+# .env с ключом
+MWS_API_KEY=ваш_ключ_здесь
+MWS_BASE_URL=https://api.gpt.mws.ru/v1
+```
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+python run_webui.py
+```
 
-## Suggestions for a good README
+---
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## 🧠 Как работает система
 
-## Name
-Choose a self-explaining name for your project.
+```
+Пользователь (OpenWebUI)
+        │
+        ▼
+pipeline_router.py          ← Адаптер OpenWebUI (текст, картинки, PDF, аудио)
+        │
+        ▼
+orchestrator.py
+  ├─ [быстрый путь]   Системные задачи → модель напрямую
+  ├─ memory_agent     Достаём факты о пользователе из ChromaDB
+  ├─ router.py        Классифицируем запрос (17+ интентов)
+  ├─ tools            Запускаем нужный инструмент (поиск / парсинг / research)
+  └─ mws_client       Генерируем ответ (текст / vision / стриминг)
+       │
+       └─ [фон]  FactExtractor сохраняет новые факты в ChromaDB
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+---
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+## ✅ Поддерживаемые сценарии
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+| Тип запроса | Что делает система |
+|---|---|
+| **Текст** | Отвечает с учётом долгосрочной памяти пользователя |
+| **Изображение** | Автоматически переключается на vision-модель |
+| **Аудио** | Транскрибирует и обрабатывает речь |
+| **PDF / CSV / DOCX** | RAG-анализ файла, определяет целевой файл при наличии нескольких |
+| **Веб-поиск** | Ищет через SearXNG (Google, Bing, DuckDuckGo, Yandex) |
+| **Парсинг страницы** | Читает URL и отвечает по содержимому |
+| **Deep Research** | Многошаговый сбор данных из нескольких источников + синтез |
+| **Генерация изображений** | Создаёт изображения через MWS API |
+| **Презентация (PPTX/PDF)** | Генерирует слайды по теме с загрузкой файла |
+| **Документ (DOCX/PDF)** | Генерирует структурированный документ по главам |
+| **Диаграмма** | Рисует схемы в Mermaid (flowchart, sequence, class и др.) |
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+---
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## 🐳 Docker-инфраструктура
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```yaml
+services:
+  app:      # OpenWebUI + наш пайплайн (порт 8080)
+  searxng:  # Self-hosted поисковик (внутренняя сеть)
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+volumes:
+  openwebui_data:  # БД и настройки OpenWebUI (переживает rebuild)
+  chroma_data:     # Векторная память (переживает rebuild)
+```
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+При каждом старте `run_webui.py` автоматически:
+- Синхронизирует конфиг OpenWebUI (модели, RAG-шаблон)
+- Регистрирует pipe-функцию `mws_router`
+- Применяет UI overlay
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+---
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+## ⚖️ Ключевые архитектурные решения
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+| Решение | Зачем |
+|---|---|
+| **CoT reasoning-модель для роутинга** | Точность классификации >99% |
+| **bge-m3 для эмбеддингов** | Нативная MWS-модель, хорошо работает с русским |
+| **Vision Lock в оркестраторе** | Гарантирует переключение на vision-модель при наличии картинок |
+| **RAG target file detection** | Определяет нужный файл при нескольких загруженных, не смешивает источники |
+| **SearXNG self-hosted** | Независимый поиск без API-ключей, поддержка 4 поисковиков |
+| **Фоновое извлечение фактов** | `asyncio.create_task` — память обновляется не блокируя ответ |
+| **Persistent volumes** | Память и настройки переживают `docker compose up --build` |
 
-## License
-For open source projects, say how it is licensed.
+---
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## 🛠 Как добавить свою фичу
+
+1. Реализуй логику в `src/tools/your_tool.py`
+2. Добавь вызов в `WorkspaceOrchestrator._execute_tools()` в `orchestrator.py`
+3. Зарегистрируй интент в роутере (`router.py`, раздел `AVAILABLE TOOLS`)
+
+> Все базовые промпты написаны **на английском** — так модели дают более стабильный результат и точнее следуют формату JSON.

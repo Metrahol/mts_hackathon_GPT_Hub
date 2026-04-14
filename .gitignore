@@ -1,0 +1,45 @@
+# Gitignore for MWS Intelligent AI Workspace
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment / secrets — никогда не коммитим реальные ключи
+.env
+.env.*
+!.env.example
+*.secret_key
+.webui_secret_key
+
+# ChromaDB persistent storage
+chroma_data/
+
+# Scratch files (temporary experiments)
+scratch/
+!scratch/example_usage.py
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
