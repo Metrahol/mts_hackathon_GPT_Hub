@@ -24,6 +24,9 @@ tiktoken>=0.7.0
 beautifulsoup4>=4.12.3
 lxml>=5.2.1
 
+# --- Document generation ---
+python-docx>=1.1.2
+
 # --- Environment ---
 python-dotenv>=1.0.1
 static-ffmpeg

@@ -32,10 +32,15 @@ RULES:
 3. If the Assistant says "I see you like Python" and the User hasn't confirmed it yet, it is NOT a fact.
 4. Each fact must be a single self-contained atomic sentence.
 5. Facts must be durable (e.g., "User is a coder"), not ephemeral (e.g., "User just said hello").
-6. If no new information is provided by the user, return an empty list [].
+6. If no new information is provided- DO NOT record conversational filler or temporary questions.
+- If NO NEW FACTS are found, return exactly this: []
+- Your response MUST be a valid JSON list of objects.
 
-Output format (strict JSON array):
-[{"content": "...", "category": "..."}]
+Example of good response:
+[{"content": "User lives in Moscow", "category": "location"}]
+
+Example if nothing found:
+[]
 """
 
 
@@ -156,11 +161,27 @@ class FactExtractor:
         return final_facts_to_save
 
     def _parse_facts(self, raw: str, user_id: str) -> list[Fact]:
-        """Парсинг JSON из ответа модели с поддержкой reasoning-блоков."""
+        """Парсинг JSON из ответа модели с поддержкой расширенных структур."""
+        # 0. Предварительная очистка от мусора типа "Here is the JSON:"
+        match = re.search(r'\[.*\]', raw, re.DOTALL)
+        if match:
+            raw = match.group(0)
+
         data = parse_json_robust(raw)
 
+        # 1. Если модель обернула список в объект {"facts": [...]} или {"data": [...]}
+        if isinstance(data, dict):
+            for key in ["facts", "data", "results", "items"]:
+                if key in data and isinstance(data[key], list):
+                    data = data[key]
+                    break
+        
+        # 2. Если все еще не список, проверяем, не пустой ли это объект
         if not data or not isinstance(data, list):
-            logger.warning("[FactExtractor] JSON массив не найден в ответе")
+            # Если это был пустой словарь или None, это нормально (нет фактов)
+            if data == {} or data is None:
+                return []
+            logger.warning(f"[FactExtractor] JSON массив не найден в ответе (тип: {type(data)})")
             return []
 
         facts: list[Fact] = []

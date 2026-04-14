@@ -21,6 +21,7 @@ import httpx
 import json
 import os
 import platform
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,7 @@ class _RequestContext:
     tool_context: str = ""
     tools_used: list[str] = field(default_factory=list)
     current_date_str: str = ""
+    history: list[Message] = field(default_factory=list) # Память для разрешения ссылок "на ту же тему"
 
 
 class WorkspaceOrchestrator:
@@ -127,6 +129,7 @@ class WorkspaceOrchestrator:
 
         # Выбор модели: если есть изображения, используем Vision-модель, иначе основную
         target_model = _settings.model_vision if request.has_images else _settings.model_general
+        logger.info(f"[Orchestrator] Вызов основной модели: {target_model} (имеет изображения: {request.has_images})")
 
         try:
             reply = await self._client.chat(
@@ -259,7 +262,7 @@ class WorkspaceOrchestrator:
         if ctx.decision.intent == IntentType.GENERATE_PRESENTATION:
             # Убрали лишний yield, так как статус теперь в статус-баре
             try:
-                links = await self._perform_presentation_generation(ctx.decision.pure_user_query, __event_emitter__=__event_emitter__)
+                links = await self._perform_presentation_generation(ctx, __event_emitter__=__event_emitter__)
                 
                 msg = "✅ **Презентация успешно создана!**\n\n"
                 msg += f"[📥 Скачать PPTX]({links['pptx']})"
@@ -277,12 +280,85 @@ class WorkspaceOrchestrator:
                 await __event_emitter__({"type": "status", "data": {"description": "Завершено", "done": True}})
             return # ОСТАНАВЛИВАЕМ СТРИМИНГ ТЕКСТА
 
+        # === ПЕРЕХВАТ ДОКУМЕНТОВ (DOCX/PDF) ===
+        if ctx.decision.intent == IntentType.GENERATE_DOCUMENT:
+            try:
+                links = await self._perform_document_generation(ctx, __event_emitter__=__event_emitter__)
+                
+                msg = "✅ **Документ успешно создан!**\n\n"
+                msg += f"[📥 Скачать DOCX]({links['docx']})"
+                if links.get("pdf"):
+                    msg += f" | [📥 Скачать PDF]({links['pdf']})"
+                msg += f"\n\n*Шрифт: {links['style']['font']}, Размер: {links['style']['size']}pt*"
+                
+                yield msg
+            except Exception as exc:
+                logger.error(f"[Orchestrator] Document generation failed: {exc}")
+                yield f"❌ **Ошибка создания документа:** {exc}"
+            
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": "Завершено", "done": True}})
+            return # ОСТАНАВЛИВАЕМ СТРИМИНГ ТЕКСТА
+
         # 5. Стриминг ответа
         system_prompt = self._build_system_prompt(ctx)
-        messages_for_llm = self._assemble_messages(system_prompt, request.messages, ctx.tool_context)
+        
+        # ОЧИСТКА КОНТЕКСТА: Если это не анализ файлов, убираем тяжелые блоки RAG
+        # Специальная чистка для VISION: удаляем "Найден 1 источник" и объединяем блоки
+        if request.has_images and request.messages:
+            last_m = request.messages[-1]
+            if isinstance(last_m.content, list):
+                new_content =[]
+                merged_text = []
+                image_blocks =[]
+                
+                for block in last_m.content:
+                    if isinstance(block, dict):
+                        if block.get("type") == "text":
+                            # Вырезаем шум RAG, но аккуратно сохраняем текст транскрипции
+                            clean_t = re.sub(
+                                r"profile\s+.*?\s+Найден \d+\s+источник[^\n]*", 
+                                "\n[🎤 ТРАНСКРИПЦИЯ ИЛИ ТЕКСТ ИЗ ФАЙЛА]:\n", 
+                                block["text"], 
+                                flags=re.DOTALL | re.IGNORECASE
+                            ).strip()
+                            if clean_t:
+                                merged_text.append(clean_t)
+                        elif block.get("type") == "image_url":
+                            image_blocks.append(block)
+                
+                # Собираем заново: ОДИН текстовый блок в начале + Изображения в конце
+                if merged_text:
+                    text_content = "\n\n".join(merged_text)
+                    # ХАК ДЛЯ ХАКАТОНА: Если есть и картинка, и транскрипция, даем жесткую команду модели
+                    if image_blocks:
+                        text_content += "\n\n[СИСТЕМНОЕ ПРАВИЛО]: Пользователь отправил ИЗОБРАЖЕНИЕ и АУДИО (текст выше). Твоя задача — внимательно изучить картинку и ответить на текстовый запрос с учетом того, что изображено на фото!"
+                    
+                    new_content.append({"type": "text", "text": text_content})
+                
+                new_content.extend(image_blocks)
+                last_m.content = new_content
+            
+            elif isinstance(last_m.content, str):
+                 last_m.content = re.sub(
+                     r"profile\s+.*?\s+Найден \d+\s+источник[^\n]*", 
+                     "\n[🎤 ТРАНСКРИПЦИЯ ИЛИ ТЕКСТ ИЗ ФАЙЛА]:\n", 
+                     last_m.content, 
+                     flags=re.DOTALL | re.IGNORECASE
+                 ).strip()
 
-        # Выбор модели для стриминга
+        history = request.get_sanitized_messages(ctx.decision.intent)
+        messages_for_llm = self._assemble_messages(system_prompt, history, ctx.tool_context)
+
+        # Выбор модели для стриминга (восстановлено: всегда используем Vision для картинок)
         target_model = _settings.model_vision if request.has_images else _settings.model_general
+        
+        # ЛОГИРОВАНИЕ ФИНАЛЬНОГО ПРОМПТА (как просил пользователь)
+        logger.info(f"--- [LLM PROMPT START] ---")
+        logger.info(f"Model: {target_model}")
+        for i, m in enumerate(messages_for_llm):
+            logger.info(f"Message {i} [{m.role}]: {str(m.content)[:500]}...")
+        logger.info(f"--- [LLM PROMPT END] ---")
 
         full_reply_parts: list[str] = []
         try:
@@ -329,17 +405,24 @@ class WorkspaceOrchestrator:
             "size": "1024x1024",
             "response_format": "b64_json"
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(f"{base_url}/images/generations", json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-            if "data" in data and len(data["data"]) > 0:
-                b64 = data["data"][0].get("b64_json")
-                if b64:
-                    return f"data:image/png;base64,{b64}"
-            raise ValueError("No base64 data in response")
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            try:
+                resp = await client.post(f"{base_url}/images/generations", json=payload, headers=headers)
+                if resp.status_code != 200:
+                    logger.error(f"❌ Ошибка API при прямой генерации ({resp.status_code}): {resp.text}")
+                    resp.raise_for_status()
+                
+                data = resp.json()
+                if "data" in data and len(data["data"]) > 0:
+                    b64 = data["data"][0].get("b64_json")
+                    if b64:
+                        return f"data:image/png;base64,{b64}"
+                raise ValueError(f"No base64 data in response: {data}")
+            except Exception as e:
+                logger.error(f"❌ Ошибка прямой генерации изображения: {repr(e)}")
+                raise
 
-    async def _pptx_parse_request(self, prompt: str, settings, headers) -> dict:
+    async def _pptx_parse_request(self, ctx: _RequestContext, settings, headers) -> dict:
         logger.info("🧠 Анализирую запрос пользователя...")
         system_prompt = (
             "Ты аналитик запросов. Вытащи из текста 3 параметра: "
@@ -348,24 +431,76 @@ class WorkspaceOrchestrator:
             "3. 'slides': Количество слайдов (число). Если не указано — верни 8. "
             "Отвечай ТОЛЬКО строгим JSON. Пример: {\"topic\": \"...\", \"theme\": \"dark\", \"slides\": 10}"
         )
+        # Добавляем историю для разрешения аналогий (на ту же тему)
+        history_str = ""
+        if hasattr(ctx, "history") and ctx.history:
+            for m in ctx.history:
+                history_str += f"{m.role.value}: {str(m.content)[:300]}\n"
+        
+        messages = []
+        if history_str:
+            messages.append({"role": "system", "content": f"HISTORY CONTEXT:\n{history_str}\n\nUse this history to resolve 'this', 'same topic', etc."})
+        messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": f"Prompt: {ctx.decision.pure_user_query}"})
+        
         payload = {
             "model": "mws-gpt-alpha",
-            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+            "messages": messages,
             "response_format": {"type": "json_object"}
         }
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             try:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
                 raw_content = resp.json()["choices"][0]["message"]["content"]
-                logger.info(f"[Orchestrator] Raw request analysis: {raw_content}")
                 parsed = parse_json_robust(raw_content)
-                if not parsed or not isinstance(parsed, dict):
-                    raise ValueError("Failed to parse request analysis JSON")
+                
+                final_topic = parsed.get("topic", ctx.decision.pure_user_query)
+                logger.info(f"[Orchestrator] PPTX Topic Resolved: '{final_topic}'")
                 return parsed
             except Exception as e:
-                logger.error(f"❌ Ошибка Роутера: {e}")
-                return {"topic": prompt, "theme": "basic", "slides": 8}
+                logger.error(f"❌ Ошибка Роутера: {repr(e)}")
+                return {"topic": ctx.decision.pure_user_query, "theme": "basic", "slides": 8}
+
+    async def _doc_parse_request(self, ctx: _RequestContext, settings, headers) -> dict:
+        logger.info("🧠 Анализирую параметры документа...")
+        system_prompt = (
+            "Ты аналитик документов. Вытащи из текста 3 параметра:\n"
+            "1. 'topic': О чем должен быть документ (тема).\n"
+            "2. 'font': Название шрифта (например, 'Arial', 'Times New Roman', 'Courier New'). Если не указан — верни 'Times New Roman'.\n"
+            "3. 'size': Размер шрифта (число). Если не указан — верни 14.\n"
+            "Отвечай ТОЛЬКО строгим JSON. Пример: {\"topic\": \"...\", \"font\": \"Arial\", \"size\": 12}"
+        )
+        # Добавляем историю для разрешения аналогий (на ту же тему)
+        history_str = ""
+        if hasattr(ctx, "history") and ctx.history:
+            for m in ctx.history:
+                history_str += f"{m.role.value}: {str(m.content)[:300]}\n"
+                
+        messages = []
+        if history_str:
+            messages.append({"role": "system", "content": f"HISTORY CONTEXT:\n{history_str}\n\nUse this history to resolve 'this', 'same topic', etc."})
+        messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": f"Prompt: {ctx.decision.pure_user_query}"})
+        
+        payload = {
+            "model": "mws-gpt-alpha",
+            "messages": messages,
+            "response_format": {"type": "json_object"}
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                raw_content = resp.json()["choices"][0]["message"]["content"]
+                parsed = parse_json_robust(raw_content)
+                
+                final_topic = parsed.get("topic", ctx.decision.pure_user_query)
+                logger.info(f"[Orchestrator] DOC Topic Resolved: '{final_topic}'")
+                return parsed or {"topic": ctx.decision.pure_user_query, "font": "Times New Roman", "size": 14}
+            except Exception as e:
+                logger.error(f"❌ Ошибка парсинга документа: {repr(e)}")
+                return {"topic": ctx.decision.pure_user_query, "font": "Times New Roman", "size": 14}
 
     async def _pptx_get_skeleton(self, topic: str, slide_count: int, settings, headers) -> dict:
         logger.info(f"🦴 Создаю структуру на {slide_count} слайдов...")
@@ -373,7 +508,7 @@ class WorkspaceOrchestrator:
             f"Ты архитектор презентаций. Создай структуру на тему '{topic}'. "
             f"АБСОЛЮТНО КРИТИЧНО: Сделай ровно {slide_count} слайдов (включая заглавный и финальный)! "
             "Верни ТОЛЬКО типы и заголовки. Поля content НЕ НУЖНЫ. "
-            "Чередуй макеты: 'text', 'columns', 'image'. Первый всегда 'title', последний 'section' с подписью 'Спасибо за внимание!'. "
+            "Чередуй макеты: 'text', 'columns', 'image'. Первый всегда 'title', последний должен быть логическим завершением темы. "
             f"Всего должно быть ровно {slide_count} элементов в массиве 'slides'. "
             "НИКОГДА НЕ ОСТАВЛЯЙ 'title' ПУСТЫМ! "
             "Отвечай ТОЛЬКО строгим JSON: {\"slides\": [{\"type\": \"...\", \"title\": \"...\"}, ...]}"
@@ -431,17 +566,32 @@ class WorkspaceOrchestrator:
 
     async def _pptx_get_image(self, query: str, settings, headers) -> Optional[BytesIO]:
         logger.info(f"🎨 Рисую: {query}...")
-        payload = {"model": "qwen-image", "prompt": f"Clean 3d illustration, minimal corporate style, plain background, NO TEXT: {query}", "n": 1}
-        async with httpx.AsyncClient(timeout=90.0, follow_redirects=True) as client:
+        payload = {
+            "model": settings.model_image_gen, 
+            "prompt": f"Clean 3d illustration, minimal corporate style, plain background, NO TEXT: {query}", 
+            "n": 1
+        }
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
             try:
                 resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/images/generations", headers=headers, json=payload)
-                resp.raise_for_status()
-                img_item = resp.json().get("data", [{}])[0]
-                if img_item.get("b64_json"): return BytesIO(base64.b64decode(img_item["b64_json"]))
-                elif img_item.get("url"): return BytesIO((await client.get(img_item["url"])).content)
+                if resp.status_code != 200:
+                    logger.error(f"❌ Ошибка API ({resp.status_code}) для запроса '{query}': {resp.text}")
+                    return None
+                    
+                data = resp.json()
+                img_item = data.get("data", [{}])[0]
+                if img_item.get("b64_json"): 
+                    return BytesIO(base64.b64decode(img_item["b64_json"]))
+                elif img_item.get("url"): 
+                    return BytesIO((await client.get(img_item["url"])).content)
+                else:
+                    logger.warning(f"⚠️ API не вернул данные картинки для запроса '{query}': {data}")
+                    return None
             except Exception as e:
-                logger.error(f"❌ Ошибка картинки: {e}")
-                raise ValueError("No base64 data in response")
+                logger.error(f"❌ Критическая ошибка при загрузке картинки для '{query}': {repr(e)}")
+                # Добавляем лог с трейсбеком для глубокой отладки
+                logger.opt(exception=True).debug("Детали ошибки картинки:")
+                return None
 
         if (
             ctx.decision.intent == IntentType.DEEP_RESEARCH
@@ -504,7 +654,57 @@ class WorkspaceOrchestrator:
                 logger.error(f"❌ Linux conversion failed: {e}")
                 return None
 
-    async def _perform_presentation_generation(self, prompt: str, __event_emitter__=None) -> Dict[str, str]:
+    @staticmethod
+    def _convert_docx_windows_sync(input_path: str, output_path: str):
+        """Синхронная конвертация через Word COM API для Windows."""
+        import comtypes.client
+        comtypes.CoInitialize() 
+        word = None
+        try:
+            word = comtypes.client.CreateObject("Word.Application")
+            # Открываем документ (Visible=False не всегда работает у Word, поэтому просто не показываем)
+            doc = word.Documents.Open(input_path, Visible=False)
+            # 17 - это константа wdFormatPDF в Word API
+            doc.SaveAs(output_path, FileFormat=17)
+            doc.Close()
+            return output_path
+        except Exception as e:
+            logger.error(f"Ошибка Word COM: {e}")
+            return None
+        finally:
+            if word:
+                word.Quit()
+            comtypes.CoUninitialize()
+
+    async def _convert_docx_to_pdf(self, input_path: str) -> Optional[str]:
+        """Асинхронный метод конвертации DOCX -> PDF (Windows/Linux)."""
+        input_path = os.path.abspath(input_path)
+        output_path = input_path.replace(".docx", ".pdf")
+        
+        if platform.system() == "Windows":
+            logger.info("🖥️ Windows detected. Using Word COM for DOCX to PDF...")
+            return await asyncio.to_thread(self._convert_docx_windows_sync, input_path, output_path)
+        else:
+            logger.info("🐧 Linux detected. Using LibreOffice for DOCX to PDF...")
+            try:
+                # Команда АБСОЛЮТНО ТАКАЯ ЖЕ, как для презентаций! LibreOffice всеяден.
+                process = await asyncio.create_subprocess_exec(
+                    'libreoffice', '--headless', '--convert-to', 'pdf', 
+                    input_path, '--outdir', os.path.dirname(input_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, stderr = await process.communicate()
+                if process.returncode == 0:
+                    return output_path
+                else:
+                    logger.error(f"❌ Linux DOCX conversion failed: {stderr.decode()}")
+                    return None
+            except Exception as e:
+                logger.error(f"❌ Linux DOCX conversion failed: {e}")
+                return None
+
+    async def _perform_presentation_generation(self, ctx: _RequestContext, __event_emitter__=None) -> Dict[str, str]:
         """Спрашивает LLM структуру в JSON и генерирует PPTX файл."""
         if Presentation is None:
             raise ImportError("Library 'python-pptx' is not installed. Please run '.venv\\Scripts\\pip install python-pptx'")
@@ -529,8 +729,8 @@ class WorkspaceOrchestrator:
 
         # 1. АНАЛИЗ ЗАПРОСА
         await update_status("🧠 Анализирую запрос пользователя...")
-        parsed_req = await self._pptx_parse_request(prompt, settings, headers)
-        topic = parsed_req.get("topic", prompt)
+        parsed_req = await self._pptx_parse_request(ctx, settings, headers)
+        topic = parsed_req.get("topic", ctx.decision.pure_user_query)
         theme = parsed_req.get("theme", "basic")
         slide_count = parsed_req.get("slides", 8)
         
@@ -606,11 +806,15 @@ class WorkspaceOrchestrator:
                         if boxes: max(boxes, key=lambda s: s.width * s.height).text = txt
                         
                     img_query = slide_content_data.get("image_query", title)
-                    img_stream = await self._pptx_get_image(img_query, settings, headers)
-                    if img_stream:
-                        pic_ph = next((p for p in slide.placeholders if p.placeholder_format.type in [18, 7]), None)
-                        if pic_ph: pic_ph.insert_picture(img_stream)
-                        else: slide.shapes.add_picture(img_stream, Inches(5.2), Inches(1.8), width=Inches(4.3))
+                    # КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Ошибка в картинке теперь не убивает генерацию
+                    try:
+                        img_stream = await self._pptx_get_image(img_query, settings, headers)
+                        if img_stream:
+                            pic_ph = next((p for p in slide.placeholders if p.placeholder_format.type in [18, 7]), None)
+                            if pic_ph: pic_ph.insert_picture(img_stream)
+                            else: slide.shapes.add_picture(img_stream, Inches(5.2), Inches(1.8), width=Inches(4.3))
+                    except Exception as img_exc:
+                        logger.error(f"⚠️ Не удалось вставить картинку на слайд {idx+1}: {img_exc}")
 
                 # Логика для обычного текста
                 else:
@@ -684,12 +888,187 @@ class WorkspaceOrchestrator:
         await update_status("✅ Презентация полностью готова!", done=True)
         return links
 
+    async def _doc_generate_plan(self, topic: str, settings, headers: dict) -> dict:
+        """Генерирует структуру документа (от 4 до 5 разделов) в формате JSON."""
+        sys_msg = (
+            "Ты — главный редактор. Составь гармоничный и логичный план отчета.\n"
+            "ВЕРНИ ТОЛЬКО JSON: {\"title\": \"Название\", \"sections\": [\"Р1\", \"Р2\", ...], \"conclusion\": \"Название заключения\"}.\n"
+            "Сделай строго от 4 до 5 разделов. Используй цифры (1. 2.) для оглавления в ответе."
+        )
+        payload = {
+            "model": settings.model_general,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"Составь план документа на тему: {topic}"}
+            ],
+            "temperature": 0.3
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"]
+            plan = parse_json_robust(raw)
+            if not plan or "sections" not in plan:
+                return {"title": topic, "sections": ["Введение", "Основная часть", "Аналитика"], "conclusion": "Заключение"}
+            return plan
+
+    async def _doc_generate_section(self, topic: str, section_title: str, plan_titles: list, settings, headers: dict) -> str:
+        """Генерирует богатый форматированием контент раздела."""
+        sys_msg = (
+            "Ты — мастер технической документации. Напиши раздел документа.\n"
+            "ТРЕБОВАНИЯ К ОФОРМЛЕНИЮ:\n"
+            "1. В ТЕЛЕ РАЗДЕЛА ЗАПРЕЩЕНО использовать цифры (1. 2.).\n"
+            "2. Используй РАЗНООБРАЗНЫЕ маркеры для списков: чередуй точки (•) и тире (-).\n"
+            "3. Используй таблицы (|...|), жирный текст (**) и курсив (*).\n"
+            "4. Пиши содержательно, до 400 слов.\n"
+            "5. ЗАПРЕЩЕНО писать название раздела в начале ответа."
+        )
+        context = f"Тема: {topic}. Раздел: {section_title}."
+        payload = {
+            "model": settings.model_general,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": context}
+            ],
+            "temperature": 0.7,
+            "max_tokens": 1000
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"]
+
+    async def _doc_generate_conclusion(self, topic: str, title: str, settings, headers: dict) -> str:
+        """Генерирует заключение и список источников с нумерацией."""
+        sys_msg = (
+            "Напиши заключение и полный список источников.\n"
+            "ВАЖНО: Для списка источников используй НУМЕРОВАННЫЙ СПИСОК (1. 2. 3.).\n"
+            "ПИШИ ДО КОНЦА, НЕ ОБРЫВАЙ СПИСОК. Минимум 5-7 источников."
+        )
+        payload = {
+            "model": settings.model_general,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"Тема: {topic}. Заключение: {title}."}
+            ],
+            "temperature": 0.5,
+            "max_tokens": 4000
+        }
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(f"{settings.mws_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"]
+
+    async def _perform_document_generation(self, ctx: _RequestContext, __event_emitter__=None) -> Dict[str, Any]:
+        """Генерирует DOCX и PDF итеративно по главам."""
+        from src.utils.document_generator import DocumentGenerator
+        from src.config import get_settings
+        
+        settings = get_settings()
+        headers = {
+            "Authorization": f"Bearer {settings.mws_api_key}",
+            "Content-Type": "application/json"
+        }
+
+        async def update_status(msg: str, done: bool = False):
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": msg, "done": True if done else False}})
+
+        # 1. ПАРАМЕТРЫ И СТРУКТУРА
+        await update_status("🎨 Выбираю стиль и проектирую структуру...")
+        params = await self._doc_parse_request(ctx, settings, headers)
+        topic = params.get("topic", ctx.decision.pure_user_query)
+        font_name = params.get("font", "Times New Roman")
+        font_size = int(params.get("size", 14))
+        
+        plan = await self._doc_generate_plan(topic, settings, headers)
+        sections = plan.get("sections", [])
+        
+        full_markdown = f"# {plan.get('title', topic)}\n\n"
+        
+        # Оглавление (с нумерацией)
+        full_markdown += "## Оглавление\n"
+        for i, s in enumerate(sections):
+            clean_s = re.sub(r'^[-•*\d\.\s]+', '', s)
+            full_markdown += f"{i+1}. {clean_s}\n"
+        
+        c_title = re.sub(r'^[-•*\d\.\s]+', '', plan.get('conclusion', 'Заключение'))
+        full_markdown += f"{len(sections)+1}. {c_title}\n\n"
+
+        # 2. Итеративная генерация глав
+        for idx, section_title in enumerate(sections):
+            status_msg = f"✍️ Пишу раздел {idx+1}/{len(sections)}: {section_title}..."
+            await update_status(status_msg)
+            
+            clean_title = re.sub(r'^[-•*\d\.\s]+', '', section_title)
+            content = await self._doc_generate_section(topic, clean_title, sections, settings, headers)
+            
+            # РАДИКАЛЬНОЕ УДАЛЕНИЕ ДУБЛЕЙ ЗАГОЛОВКОВ
+            content_lines = content.strip().split('\n')
+            if content_lines and content_lines[0].strip().startswith('#'):
+                # Если первая строка - заголовок и он похож на название раздела, удаляем его
+                first_line = content_lines[0].strip().lower()
+                title_lower = clean_title.lower()
+                if title_lower in first_line or first_line.strip('# ').strip() == title_lower:
+                    content = '\n'.join(content_lines[1:]).strip()
+
+            full_markdown += f"## {idx+1}. {clean_title}\n\n{content}\n\n"
+
+        # 3. Заключение
+        await update_status("🏁 Оформляю выводы и источники...")
+        conclusion = await self._doc_generate_conclusion(topic, plan.get("conclusion", "Заключение"), settings, headers)
+        full_markdown += f"## {len(sections)+1}. {c_title}\n\n{conclusion}\n\n"
+
+        # 4. Сборка файлов
+        await update_status("📄 Собираю финальный документ...")
+
+        # 3. Создание DOCX и PDF
+        links = {"docx": "", "pdf": "", "style": {"font": font_name, "size": font_size}}
+        
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            docx_path = os.path.join(tmp_dir, "document.docx")
+            await DocumentGenerator.create_docx_from_markdown(full_markdown, docx_path, font_name=font_name, font_size=font_size)
+            
+            pdf_path = await self._convert_docx_to_pdf(docx_path)
+            
+            await update_status("☁️ Загружаю в облако...")
+            
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                # Загрузка DOCX
+                try:
+                    with open(docx_path, "rb") as f:
+                        files = {'file': ('document.docx', f.read(), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')}
+                        resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files)
+                        if resp.status_code == 200 and resp.json().get('status') == 'success':
+                            links["docx"] = resp.json()['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
+                except Exception as e: logger.error(f"Doc upload error: {e}")
+
+                # Загрузка PDF
+                if pdf_path and os.path.exists(pdf_path):
+                    try:
+                        with open(pdf_path, "rb") as f:
+                            files = {'file': ('document.pdf', f.read(), 'application/pdf')}
+                            resp = await client.post('https://tmpfiles.org/api/v1/upload', files=files)
+                            if resp.status_code == 200 and resp.json().get('status') == 'success':
+                                links["pdf"] = resp.json()['data']['url'].replace('tmpfiles.org/', 'tmpfiles.org/dl/')
+                    except Exception as e: logger.error(f"PDF upload error: {e}")
+
+            # Fallback на base64 для DOCX если не загрузилось
+            if not links["docx"]:
+                with open(docx_path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                    links["docx"] = f"data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,{b64}"
+
+        await update_status("✅ Документ готов!", done=True)
+        return links
+
     # ── Приватные методы: этапы пайплайна ─────────────────────
 
     async def _prepare_context(self, request: ChatRequest) -> _RequestContext:
         """
         Выполняет поиск в памяти, роутинг и запуск инструментов.
         """
+        t_start = time.monotonic()
         user_message = request.last_user_message
         current_date_str = datetime.datetime.now().strftime("%A, %d %B %Y %H:%M")
 
@@ -698,13 +1077,26 @@ class WorkspaceOrchestrator:
             user_id=request.user_id,
             query_text=user_message,
         )
+        logger.debug(f"[Orchestrator] Память извлечена за {(time.monotonic() - t_start)*1000:.0f}ms")
+
+        # Собираем информацию о вложениях для роутера (на основе ВСЕЙ истории)
+        attachments_info = []
+        if request.has_images: attachments_info.append("IMAGES")
+        if request.has_files: attachments_info.append("DOCUMENTS/PDF/TEXT")
+        if request.has_audio: attachments_info.append("AUDIO_TRANSCRIPTION")
 
         # Шаг 3: Классификация интента (роутинг)
+        # Оптимизация: передаем Роутеру только последние 5 сообщений для скорости
+        router_history = request.messages[:-1][-5:] if len(request.messages) > 1 else []
+        
+        t_router = time.monotonic()
         decision = await self._router.classify(
             user_message=user_message,
-            conversation_context=request.messages[:-1],
+            conversation_context=router_history,
             current_date_str=current_date_str,
+            attachments_info=attachments_info,
         )
+        logger.info(f"[Orchestrator] Роутер: {decision.intent} ({decision.confidence*100:.0f}%) за {(time.monotonic() - t_router)*1000:.0f}ms")
 
         # Vision Lock: если есть картинки и роутер не нашел специфичного интента, 
         # принудительно включаем режим анализа изображений
@@ -721,6 +1113,7 @@ class WorkspaceOrchestrator:
             memory_ctx=memory_ctx,
             decision=decision,
             current_date_str=current_date_str,
+            history=router_history, # Сохраняем историю для разрешения ссылок "на ту же тему"
         )
         await self._execute_tools(ctx, decision.pure_user_query or user_message)
 
@@ -898,12 +1291,41 @@ class WorkspaceOrchestrator:
                     f"2. You MUST extract the exact value corresponding to TODAY'S DATE ({ctx.current_date_str}).\n"
                     "3. CRITICAL: If the provided document/context DOES NOT contain the answer, answer seamlessly using your internal knowledge. DO NOT say 'I did not find this in the context'."
                 )
+        elif ctx.decision.intent == IntentType.IMAGE:
+            parts.append(
+                "\n\n[VISION GUIDELINES]\n"
+                "1. You are analyzing an image provided by the user.\n"
+                "2. IMPORTANT: If there is a text instruction or audio transcription accompanying the image, PRIORITIZE it above everything else.\n"
+                "3. Perform deep analysis (e.g., trends, causes, reasons) as requested. Do NOT just describe the image unless asked for a simple description.\n"
+                "4. If the user asks for a chart analysis, look for specific values and labels to justify your answer."
+            )
+        elif ctx.decision.intent == IntentType.DIAGRAM:
+            parts.append(
+                "\n\n[DIAGRAM GUIDELINES]\n"
+                "1. The user wants a diagram or flowchart. You MUST use Mermaid syntax.\n"
+                "2. Wrap the code in a triple-backtick block with the 'mermaid' language identifier.\n"
+                "3. CRITICAL: Always use double quotes for ALL node labels to avoid parsing errors with special characters. "
+                "FORMAT: node_id[\"Label with (Parentheses) or symbols\"].\n"
+                "4. Example: ```mermaid\ngraph TD\n  A[\"Start (Initialize)\"] --> B{\"Process?\"}\n  B -->|\"Yes\"| C[\"Apply O(N³)\"]\n  B -->|\"No\"| D[\"End\"]\n```\n"
+                "5. For `classDiagram`, define enums as classes with the `<<enumeration>>` stereotype (e.g., `class Role { <<enumeration>> \n ADMIN \n }`).\n"
+                "6. Always wrap relationship labels in double quotes: `A --> B : \"description\"`.\n"
+                "7. For complex diagrams, avoid `(` or `)` in node IDs themselves, use them ONLY inside quoted labels.\n"
+                "8. Choose the appropriate Mermaid type (graph TD, sequenceDiagram, classDiagram, etc.) based on the request."
+            )
+        else:
+            parts.append(
+                "\n\n[CONTEXT NOTICE]\n"
+                "Some document context (RAG) might have been hidden to prioritize your current discussion. "
+                "If the user asks about uploaded files, acknowledge that you can see them if requested."
+            )
 
         memory_block = ctx.memory_ctx.to_system_prompt_block()
         if memory_block:
             parts.append(f"\n\n{memory_block}")
 
         return "".join(parts)
+
+
 
     @staticmethod
     def _assemble_messages(
@@ -914,6 +1336,7 @@ class WorkspaceOrchestrator:
         """Сборка списка сообщений для LLM."""
         msgs: list[Message] = [Message(role=Role.SYSTEM, content=system_prompt)]
 
+        # Внедряем tool_context (например, RAG) только если это уместно для интента
         if tool_context:
             msgs.append(
                 Message(

@@ -354,6 +354,17 @@ def main():
     env["DATABASE_URL"] = f"sqlite:///{get_openwebui_paths()[2].as_posix()}"
     env["ENABLE_OLLAMA_API"] = "False"
 
+    # Автосинхронизация MWS-ключей с OpenWebUI runtime, чтобы не держать
+    # отдельные ручные настройки в UI для текста/аудио.
+    mws_key = env.get("MWS_API_KEY")
+    mws_url = env.get("MWS_BASE_URL", "https://api.gpt.mws.ru/v1")
+    if mws_key:
+        env["OPENAI_API_KEY"] = mws_key
+        env["OPENAI_API_BASE_URL"] = mws_url
+        env["AUDIO_STT_OPENAI_API_KEY"] = mws_key
+        env["AUDIO_STT_OPENAI_API_BASE_URL"] = mws_url
+        env["AUDIO_OPENAI_API_KEY"] = mws_key
+        env["AUDIO_OPENAI_API_BASE_URL"] = mws_url
     try:
         process = subprocess.Popen(cmd, env=env)
         threading.Thread(

@@ -563,6 +563,43 @@
 
     const originalFetch = window.fetch.bind(window);
 
+    async function withDeepResearchMetadata(input, init) {
+      const request = input instanceof Request ? input : null;
+      const initialBody =
+        typeof init?.body === "string"
+          ? init.body
+          : request
+            ? await request.clone().text()
+            : null;
+
+      if (!initialBody) {
+        return { input, init };
+      }
+
+      try {
+        const payload = JSON.parse(initialBody);
+        payload.metadata = payload.metadata || {};
+        payload.metadata.deep_research_mode = true;
+
+        const nextBody = JSON.stringify(payload);
+
+        if (request) {
+          const nextRequest = new Request(request, { body: nextBody });
+          return { input: nextRequest, init: undefined };
+        }
+
+        return {
+          input,
+          init: {
+            ...init,
+            body: nextBody,
+          },
+        };
+      } catch (_) {
+        return { input, init };
+      }
+    }
+
     window.fetch = async (input, init) => {
       const url =
         typeof input === "string"
@@ -579,22 +616,8 @@
         return originalFetch(input, init);
       }
 
-      try {
-        if (!init?.body || typeof init.body !== "string") {
-          return originalFetch(input, init);
-        }
-
-        const payload = JSON.parse(init.body);
-        payload.metadata = payload.metadata || {};
-        payload.metadata.deep_research_mode = true;
-
-        return originalFetch(input, {
-          ...init,
-          body: JSON.stringify(payload),
-        });
-      } catch (_) {
-        return originalFetch(input, init);
-      }
+      const next = await withDeepResearchMetadata(input, init);
+      return originalFetch(next.input, next.init);
     };
   }
 

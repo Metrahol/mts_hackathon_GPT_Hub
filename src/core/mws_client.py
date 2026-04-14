@@ -13,6 +13,7 @@ src/core/mws_client.py
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, AsyncIterator, Optional, Union
 
 import httpx
@@ -149,6 +150,44 @@ class MWSClient:
         except Exception as exc:
             logger.error(f"[MWSClient] Ошибка стрима: {exc}")
             raise
+
+    async def transcribe(self, file_path: str, model: str) -> Optional[str]:
+        """
+        Транскрибирует аудиофайл через API MWS (/audio/transcriptions).
+        """
+        # Для транскрипции используем multipart/form-data. 
+        # API ожидает Authorization заголовок, но Content-Type httpx поставит сам.
+        headers = {
+            "Authorization": f"Bearer {self._settings.mws_api_key}"
+        }
+        
+        try:
+            # Если клиент не инициализирован через контекстный менеджер, создаем временный
+            if self._client is None:
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    return await self._do_transcribe(client, file_path, model, headers)
+            else:
+                return await self._do_transcribe(self._client, file_path, model, headers)
+        except Exception as e:
+            logger.error(f"[MWSClient] Ошибка транскрибации: {e}")
+            return None
+
+    async def _do_transcribe(self, client: httpx.AsyncClient, file_path: str, model: str, headers: dict) -> Optional[str]:
+        with open(file_path, "rb") as f:
+            files = {"file": (os.path.basename(file_path), f, "audio/mpeg")}
+            data = {"model": model}
+            
+            # Внимание: для транскрибации используем полный URL или путь относительно base_url
+            # Если base_url уже включает домен, httpx поймет.
+            resp = await client.post(
+                f"{self._base_url}/audio/transcriptions",
+                headers=headers,
+                data=data,
+                files=files
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            return result.get("text", "")
 
     async def embed(self, input_data: Union[str, list[str]]) -> Union[list[float], list[list[float]]]:
         """
