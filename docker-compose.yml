@@ -17,6 +17,8 @@ services:
     volumes:
       - openwebui_data:/data/openwebui
       - chroma_data:/app/chroma_data
+      - ./ui/openwebui/loader.js:/usr/local/lib/python3.11/site-packages/open_webui/static/loader.js:ro
+      - ./ui/openwebui/custom.css:/usr/local/lib/python3.11/site-packages/open_webui/static/custom.css:ro
 
   searxng:
     image: searxng/searxng:latest
