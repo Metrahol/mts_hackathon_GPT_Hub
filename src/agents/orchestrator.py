@@ -1373,13 +1373,16 @@ class WorkspaceOrchestrator:
                 "\n\n[DIAGRAM GUIDELINES]\n"
                 "1. The user wants a diagram or flowchart. You MUST use Mermaid syntax.\n"
                 "2. Wrap the code in a triple-backtick block with the 'mermaid' language identifier.\n"
-                "3. CRITICAL: Always use double quotes for ALL node labels to avoid parsing errors with special characters. "
-                "FORMAT: node_id[\"Label with (Parentheses) or symbols\"].\n"
-                "4. Example: ```mermaid\ngraph TD\n  A[\"Start (Initialize)\"] --> B{\"Process?\"}\n  B -->|\"Yes\"| C[\"Apply O(N³)\"]\n  B -->|\"No\"| D[\"End\"]\n```\n"
-                "5. For `classDiagram`, define enums as classes with the `<<enumeration>>` stereotype (e.g., `class Role { <<enumeration>> \n ADMIN \n }`).\n"
-                "6. Always wrap relationship labels in double quotes: `A --> B : \"description\"`.\n"
-                "7. For complex diagrams, avoid `(` or `)` in node IDs themselves, use them ONLY inside quoted labels.\n"
-                "8. Choose the appropriate Mermaid type (graph TD, sequenceDiagram, classDiagram, etc.) based on the request."
+                "3. CRITICAL: Node IDs MUST be plain Latin letters or numbers only (A, B, C1, nodeX). "
+                "NEVER use Cyrillic, spaces, or special characters in node IDs. "
+                "Node LABELS (inside quotes) can be in any language including Russian.\n"
+                "4. CRITICAL: Always use double quotes for ALL node labels: node_id[\"Текст на русском\"].\n"
+                "5. CRITICAL: Edge labels MUST be wrapped in double quotes on BOTH sides: A -->|\"Label\"| B. "
+                "Never leave edge label quotes unclosed.\n"
+                "6. Example: ```mermaid\ngraph TD\n  A[\"Введение\"] --> B[\"Область исследования\"]\n  B -->|\"Проблема\"| C[\"Цели\"]\n  C --> D[\"Методология\"]\n```\n"
+                "7. For `classDiagram`, define enums as classes with the `<<enumeration>>` stereotype.\n"
+                "8. For complex diagrams, avoid `(` or `)` in node IDs themselves, use them ONLY inside quoted labels.\n"
+                "9. Choose the appropriate Mermaid type (graph TD, sequenceDiagram, classDiagram, etc.) based on the request."
             )
         else:
             parts.append(
