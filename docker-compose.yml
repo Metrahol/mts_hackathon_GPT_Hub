@@ -9,6 +9,8 @@ services:
     environment:
       OPEN_WEBUI_DATA_DIR: /data/openwebui
       SEARXNG_BASE_URL: http://searxng:8080
+      ENABLE_COMMUNITY_SHARING: "false"
+      WEBUI_DEFAULT_PROMPT_SUGGESTIONS: "[]"
       RAG_TEMPLATE: "User's file context:\n<context>\n{{CONTEXT}}\n</context>\n\nRULES:\n1. If the current prompt explicitly asks about the file/document, use the <context>.\n2. If the prompt is a continuation of the PREVIOUS conversation (e.g. discussing fruits, a general topic), COMPLETELY IGNORE the context and answer based on the chat history.\n3. NEVER say \"Based on the context\" or mention that the context doesn't have the answer. Just answer naturally."
     depends_on:
       - searxng
