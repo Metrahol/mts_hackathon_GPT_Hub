@@ -17,6 +17,7 @@ run_webui.py
 import json
 import importlib.util
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -32,11 +33,56 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+def get_openwebui_package_dir() -> Path:
+    spec = importlib.util.find_spec("open_webui")
+    if spec is None or spec.origin is None:
+        raise RuntimeError("open_webui package is not installed in the current Python environment.")
+    return Path(spec.origin).resolve().parent
+
+
+def ensure_openwebui_data_dir(package_data_dir: Path, data_dir: Path):
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    for subdir in ("cache", "uploads", "vector_db"):
+        (data_dir / subdir).mkdir(parents=True, exist_ok=True)
+
+    if package_data_dir.resolve() == data_dir.resolve():
+        return
+
+    seed_files = ("webui.db", "readme.txt")
+    for file_name in seed_files:
+        source = package_data_dir / file_name
+        target = data_dir / file_name
+        if source.exists() and not target.exists():
+            shutil.copy2(source, target)
+
+
 def get_openwebui_paths() -> tuple[Path, Path, Path]:
-    openwebui_dir = Path(sys.prefix) / "Lib" / "site-packages" / "open_webui"
+    openwebui_dir = get_openwebui_package_dir()
     static_dir = openwebui_dir / "static"
-    db_path = openwebui_dir / "data" / "webui.db"
+    package_data_dir = openwebui_dir / "data"
+    data_dir = Path(os.environ.get("OPEN_WEBUI_DATA_DIR") or os.environ.get("DATA_DIR") or package_data_dir)
+    ensure_openwebui_data_dir(package_data_dir, data_dir)
+    db_path = data_dir / "webui.db"
     return openwebui_dir, static_dir, db_path
+
+
+def get_openwebui_command() -> list[str]:
+    candidates = [
+        Path(sys.prefix) / "Scripts" / "open-webui.exe",
+        Path(sys.prefix) / "Scripts" / "open-webui",
+        Path(sys.prefix) / "bin" / "open-webui",
+    ]
+
+    for candidate in candidates:
+        if candidate.exists():
+            return [str(candidate), "serve"]
+
+    open_webui_cli = shutil.which("open-webui")
+    if open_webui_cli:
+        return [open_webui_cli, "serve"]
+
+    raise RuntimeError("open-webui CLI not found. Install the open-webui package first.")
 
 
 def configure_openwebui_runtime_env():
@@ -44,8 +90,8 @@ def configure_openwebui_runtime_env():
     Приводит env к той схеме путей, которую использует packaged open-webui.
     Без этого внутренние импорты OpenWebUI могут смотреть не в ту БД.
     """
-    openwebui_dir, _, db_path = get_openwebui_paths()
-    data_dir = openwebui_dir / "data"
+    _, _, db_path = get_openwebui_paths()
+    data_dir = db_path.parent
 
     os.environ["FROM_INIT_PY"] = "True"
     os.environ["DATA_DIR"] = str(data_dir)
@@ -130,6 +176,17 @@ def get_pipe_model_order() -> list[str]:
     return ordered_ids
 
 
+RAG_TEMPLATE = """User's file context:
+<context>
+{{CONTEXT}}
+</context>
+
+RULES:
+1. If the current prompt explicitly asks about the file/document, use the <context>.
+2. If the prompt is a continuation of the PREVIOUS conversation (e.g. discussing fruits, a general topic), COMPLETELY IGNORE the context and answer based on the chat history.
+3. NEVER say "Based on the context" or mention that the context doesn't have the answer. Just answer naturally."""
+
+
 def sync_openwebui_persistent_config():
     """
     Правит persistent config OpenWebUI напрямую в webui.db.
@@ -170,6 +227,10 @@ def sync_openwebui_persistent_config():
             "enable": False,
             "models": [],
         }
+
+        # RAG-шаблон: всегда перезаписываем, чтобы он не сбрасывался на дефолт
+        data.setdefault("rag", {})
+        data["rag"]["template"] = RAG_TEMPLATE
 
         current_openai = data.get("openai") if isinstance(data.get("openai"), dict) else {}
         current_openai_urls = current_openai.get("api_base_urls") or ["https://api.gpt.mws.ru/v1"]
@@ -301,6 +362,45 @@ def sync_openwebui_pipe_function():
         print(f"[SYSTEM] Updated OpenWebUI pipe function: {function_id}")
 
 
+def wait_and_resync(process: subprocess.Popen, timeout: int = 120):
+    """
+    Ждёт появления webui.db (OpenWebUI завершит миграции),
+    затем повторно синхронизирует конфиг и pipe-функцию.
+    Нужно для первого Docker-запуска, когда volume пустой.
+    """
+    _, _, db_path = get_openwebui_paths()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if process.poll() is not None:
+            return  # процесс уже завершился
+        if db_path.exists() and db_path.stat().st_size > 0:
+            break
+        time.sleep(3)
+    else:
+        print("[WARNING] webui.db did not appear within timeout — skipping post-start resync.")
+        return
+
+    # Ещё немного ждём: OpenWebUI может держать DB открытой во время миграций
+    time.sleep(5)
+    if process.poll() is not None:
+        return
+
+    print("[SYSTEM] Post-start resync: syncing config and pipe function...")
+    try:
+        sync_openwebui_persistent_config()
+    except Exception as e:
+        print(f"[ERROR] Post-start config sync failed: {e}")
+    try:
+        sync_openwebui_pipe_function()
+    except Exception as e:
+        print(f"[ERROR] Post-start pipe sync failed: {e}")
+    try:
+        apply_openwebui_ui_overlays()
+    except Exception as e:
+        print(f"[ERROR] Post-start UI overlay failed: {e}")
+    print("[SYSTEM] Post-start resync complete.")
+
+
 def main():
     print("--- Intelligent AI Workspace Runner ---")
 
@@ -315,8 +415,10 @@ def main():
     if env_path.exists():
         load_dotenv(env_path)
         print(f"[SYSTEM] Environment variables loaded from {env_path}")
+    elif os.environ.get("MWS_API_KEY"):
+        print("[SYSTEM] Running in Docker/shell — using environment variables.")
     else:
-        print("[WARNING] .env file not found. Using system environment.")
+        print("[WARNING] .env file not found and MWS_API_KEY is not set.")
 
     configure_openwebui_runtime_env()
 
@@ -337,8 +439,7 @@ def main():
 
     print("[SYSTEM] Starting OpenWebUI serve...")
 
-    webui_exe = Path(sys.prefix) / "Scripts" / "open-webui.exe"
-    cmd = [str(webui_exe), "serve"] if webui_exe.exists() else ["open-webui", "serve"]
+    cmd = get_openwebui_command()
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -350,8 +451,9 @@ def main():
     env["https_proxy"] = ""
     env["BYPASS_MODEL_ACCESS_CONTROL"] = "True"
     env["FROM_INIT_PY"] = "True"
-    env["DATA_DIR"] = str(get_openwebui_paths()[0] / "data")
-    env["DATABASE_URL"] = f"sqlite:///{get_openwebui_paths()[2].as_posix()}"
+    _, _, db_path = get_openwebui_paths()
+    env["DATA_DIR"] = str(db_path.parent)
+    env["DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
     env["ENABLE_OLLAMA_API"] = "False"
 
     # Автосинхронизация MWS-ключей с OpenWebUI runtime, чтобы не держать
@@ -369,6 +471,11 @@ def main():
         process = subprocess.Popen(cmd, env=env)
         threading.Thread(
             target=keep_openwebui_ui_overlays_fresh,
+            args=(process,),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=wait_and_resync,
             args=(process,),
             daemon=True,
         ).start()

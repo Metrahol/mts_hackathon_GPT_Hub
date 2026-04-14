@@ -625,42 +625,47 @@
 
   function createDRMenuItem() {
     const on = isDRModeOn();
-    const item = document.createElement("button");
-    item.type = "button";
-    item.dataset.gpthubDrItem = "1";
-    item.innerHTML = `
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
-           stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+
+    // Оборачиваем в div.w-full — точно как структура пунктов меню OpenWebUI
+    const wrapper = document.createElement("div");
+    wrapper.className = "w-full";
+    wrapper.dataset.gpthubDrItem = "1";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    // Те же классы, что у нативных пунктов меню
+    btn.className = "flex w-full gap-2 items-center px-3 py-1.5 text-sm select-none cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50 rounded-xl";
+    if (on) btn.style.color = "rgb(34,211,238)";
+
+    btn.innerHTML = `
+      <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none"
+           viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" class="size-4">
         <circle cx="10.5" cy="10.5" r="6"/>
         <path d="M15 15 19.5 19.5"/>
         <path d="M10.5 7.5v6M7.5 10.5h6"/>
       </svg>
-      <span style="flex:1;text-align:left">Deep research</span>
+      <div class="line-clamp-1" style="flex:1">Deep research</div>
       <span class="gpthub-dr-badge" style="
-        font-size:11px;font-weight:600;letter-spacing:.04em;
-        color:${on ? "rgb(34,211,238)" : "rgba(255,255,255,0.35)"};
+        font-size:11px;font-weight:600;letter-spacing:.04em;margin-left:auto;
+        color:${on ? "rgb(34,211,238)" : "rgba(156,163,175,0.7)"};
       ">${on ? "ON" : "OFF"}</span>
     `;
-    item.style.cssText = `
-      display:flex;align-items:center;gap:10px;width:100%;
-      padding:8px 14px;background:transparent;border:none;
-      cursor:pointer;font-size:13.5px;
-      color:${on ? "rgb(34,211,238)" : "inherit"};
-      transition:background 120ms ease;
-    `;
-    item.addEventListener("pointerenter", () => {
-      item.style.background = "rgba(255,255,255,0.06)";
-    });
-    item.addEventListener("pointerleave", () => {
-      item.style.background = "transparent";
-    });
-    item.addEventListener("click", (e) => {
+
+    btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       setDRMode(!isDRModeOn());
-      if (_anime) _anime.animate(item, { scale: [1, 1.08, 1], duration: 280, ease: "out(3)" });
+      const newOn = isDRModeOn();
+      const badge = btn.querySelector(".gpthub-dr-badge");
+      if (badge) {
+        badge.textContent = newOn ? "ON" : "OFF";
+        badge.style.color = newOn ? "rgb(34,211,238)" : "rgba(156,163,175,0.7)";
+      }
+      btn.style.color = newOn ? "rgb(34,211,238)" : "";
     });
-    return item;
+
+    wrapper.appendChild(btn);
+    return wrapper;
   }
 
   function injectDRIntoMenu(menu) {
@@ -710,30 +715,16 @@
   function findDRMenuTarget(root) {
     if (!(root instanceof HTMLElement)) return null;
 
-    const buttons = Array.from(root.querySelectorAll("button, [role='menuitem']")).filter((node) => {
-      if (!(node instanceof HTMLElement)) return false;
-      if (node.dataset.gpthubDrItem === "1") return false;
+    // Ищем кнопки с точным классом пунктов меню OpenWebUI (кнопка «+»)
+    const menuBtns = Array.from(
+      root.querySelectorAll("button.flex.w-full.gap-2.items-center.px-3.py-1\\.5")
+    ).filter((n) => !n.closest("[data-gpthub-dr-item]"));
 
-      const visible = node.offsetParent !== null || getComputedStyle(node).position === "fixed";
-      if (!visible) return false;
+    if (!menuBtns.length) return null;
 
-      return /upload|attach|file|camera|microphone|media|screenshot|image|plus|file(s)?|С„Р°Р№Р»|РєР°РјРµСЂ|РјРёРєСЂРѕС„РѕРЅ|РґРѕР±Р°РІ|РїСЂРёРєСЂРµРї|СЃРєСЂРёРЅС€РѕС‚/i.test(node.textContent || "");
-    });
-
-    if (!buttons.length) return null;
-
-    const parentCounts = new Map();
-    buttons.forEach((button) => {
-      const parent = button.parentElement;
-      if (!parent) return;
-      parentCounts.set(parent, (parentCounts.get(parent) || 0) + 1);
-    });
-
-    const rankedParents = Array.from(parentCounts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].childElementCount - b[0].childElementCount)
-      .map(([parent]) => parent);
-
-    return rankedParents[0] || buttons[0].parentElement || null;
+    // Родитель первой кнопки — это div.w-full, его родитель — контейнер меню
+    const firstParent = menuBtns[0].parentElement; // div.w-full
+    return firstParent?.parentElement || firstParent || null;
   }
 
   /**
@@ -778,29 +769,16 @@
   }
 
   function _tryInjectDRInNode(root) {
-    // Ищем контейнер, который похож на дропдаун кнопки «+»:
-    // содержит кнопки с текстом про файлы/камеру и находится внутри #chat-pane
-    const candidates = [root, ...Array.from(root.querySelectorAll ? root.querySelectorAll("*") : [])];
-    for (const el of candidates) {
-      if (!(el instanceof HTMLElement)) continue;
-      const btns = Array.from(el.querySelectorAll("button, [role='menuitem']"));
-      if (btns.length < 1) continue;
+    if (!(root instanceof HTMLElement)) return;
 
-      const visible = el.offsetParent !== null || getComputedStyle(el).position === "fixed";
-      if (!visible) continue;
+    // Ищем по точному классу кнопок меню OpenWebUI (кнопка «+»)
+    const menuBtns = root.querySelectorAll(
+      "button.flex.w-full.gap-2.items-center.px-3.py-1\\.5"
+    );
+    if (!menuBtns.length) return;
 
-      const hasFileOpt = btns.some((b) =>
-        /upload|файл|file|camera|камер|microphone|микрофон|медиа|media|скриншот|screenshot/i.test(b.textContent || "")
-      );
-      const hasAttachmentOpt = btns.some((b) =>
-        /upload|attach|file|camera|microphone|media|screenshot|image|plus|file(s)?|media/i.test(b.textContent || "")
-      );
-      if (!hasFileOpt && !hasAttachmentOpt) continue;
-
-      const menuTarget = findDRMenuTarget(el) || el;
-      injectDRIntoMenu(menuTarget);
-      break;
-    }
+    const target = findDRMenuTarget(root);
+    if (target) injectDRIntoMenu(target);
   }
 
   // ─── Hero: монтирование ─────────────────────────────────────────────────────

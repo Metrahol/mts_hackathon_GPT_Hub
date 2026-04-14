@@ -17,8 +17,10 @@ venv/
 env/
 
 # Environment / secrets
-.env
+# Hackathon mode: the root .env is intentionally versioned in this private repo
+# to support one-command docker startup with a temporary key.
 .env.*
+!.env.example
 *.secret_key
 .webui_secret_key
 

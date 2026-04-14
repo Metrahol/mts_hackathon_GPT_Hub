@@ -80,7 +80,9 @@ class _RequestContext:
     tool_context: str = ""
     tools_used: list[str] = field(default_factory=list)
     current_date_str: str = ""
-    history: list[Message] = field(default_factory=list) # Память для разрешения ссылок "на ту же тему"
+    history: list[Message] = field(default_factory=list)
+    target_file: str = ""       # Имя файла, о котором спрашивает пользователь
+    all_rag_files: list = field(default_factory=list)  # Все файлы в RAG-контексте
 
 
 class WorkspaceOrchestrator:
@@ -404,36 +406,53 @@ class WorkspaceOrchestrator:
         )
 
     async def _perform_image_generation(self, prompt: str, model: str) -> str:
-        """Вызов MWS API для генерации картинки в base64."""
+        """Вызов MWS API для генерации картинки. Возвращает URL или data-URI."""
         settings = get_settings()
         base_url = settings.mws_base_url.rstrip("/")
         headers = {
             "Authorization": f"Bearer {settings.mws_api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "n": 1,
-            "size": "1024x1024",
-            "response_format": "b64_json"
-        }
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            try:
-                resp = await client.post(f"{base_url}/images/generations", json=payload, headers=headers)
-                if resp.status_code != 200:
-                    logger.error(f"❌ Ошибка API при прямой генерации ({resp.status_code}): {resp.text}")
-                    resp.raise_for_status()
-                
-                data = resp.json()
-                if "data" in data and len(data["data"]) > 0:
-                    b64 = data["data"][0].get("b64_json")
-                    if b64:
-                        return f"data:image/png;base64,{b64}"
-                raise ValueError(f"No base64 data in response: {data}")
-            except Exception as e:
-                logger.error(f"❌ Ошибка прямой генерации изображения: {repr(e)}")
-                raise
+
+        # Пробуем url-формат (быстрее), потом b64_json как fallback.
+        # Таймаут 30 сек — если API не отвечает дольше, значит эндпоинт недоступен.
+        for fmt in ("url", "b64_json"):
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "n": 1,
+                "size": "512x512",
+                "response_format": fmt,
+            }
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                try:
+                    resp = await client.post(
+                        f"{base_url}/images/generations", json=payload, headers=headers
+                    )
+                    if resp.status_code != 200:
+                        logger.warning(f"[ImageGen] {fmt} → HTTP {resp.status_code}")
+                        continue
+
+                    data = resp.json()
+                    item = data.get("data", [{}])[0] if data.get("data") else {}
+
+                    if fmt == "url" and item.get("url"):
+                        return item["url"]
+                    if fmt == "b64_json" and item.get("b64_json"):
+                        return f"data:image/png;base64,{item['b64_json']}"
+
+                    logger.warning(f"[ImageGen] {fmt} → пустой ответ: {data}")
+                except httpx.TimeoutException:
+                    logger.warning(f"[ImageGen] {fmt} → эндпоинт не отвечает (таймаут 30с)")
+                    break  # Если таймаут — дальше ждать бесполезно
+                except Exception as e:
+                    logger.warning(f"[ImageGen] {fmt} → {repr(e)}")
+                    continue
+
+        raise RuntimeError(
+            "Сервис генерации изображений сейчас недоступен. "
+            "Попробуйте позже или обратитесь к администратору."
+        )
 
     async def _pptx_parse_request(self, ctx: _RequestContext, settings, headers) -> dict:
         logger.info("🧠 Анализирую запрос пользователя...")
@@ -1053,6 +1072,44 @@ class WorkspaceOrchestrator:
 
     # ── Приватные методы: этапы пайплайна ─────────────────────
 
+    @staticmethod
+    def _extract_all_rag_files(message_text: str) -> list:
+        """Извлекает все имена файлов из RAG [source N] блоков в сообщении пользователя."""
+        pattern = r'\[source \d+\]\s*\n([^\n]+\.(?:pdf|csv|txt|docx|xlsx|pptx|json|md))'
+        matches = re.findall(pattern, message_text, re.IGNORECASE)
+        return [m.strip() for m in matches]
+
+    @staticmethod
+    def _extract_target_file(message_text: str, all_rag_files: list) -> str:
+        """Определяет файл, о котором спрашивает пользователь, на основе текста вопроса."""
+        if not all_rag_files:
+            return ""
+        if len(all_rag_files) == 1:
+            return all_rag_files[0]
+
+        # Вопрос пользователя — текст ДО блока ### Context
+        parts = message_text.split("### Context")
+        user_question = parts[0].strip() if len(parts) > 1 else message_text
+        q_lower = user_question.lower()
+
+        # 1. Явное упоминание имени файла (в т.ч. @filename)
+        for fname in all_rag_files:
+            if fname.lower() in q_lower:
+                return fname
+
+        # 2. Ключевые слова по расширению
+        if any(w in q_lower for w in ["pdf", "документ", "отчёт", "отчет", "report", "contract", "договор"]):
+            for f in all_rag_files:
+                if f.lower().endswith(".pdf"):
+                    return f
+        if any(w in q_lower for w in ["csv", "таблиц", "данны", "excel", "xlsx", "spreadsheet", "строк", "колонк"]):
+            for f in all_rag_files:
+                if f.lower().endswith((".csv", ".xlsx")):
+                    return f
+
+        # 3. По умолчанию — последний файл (самый недавно загруженный)
+        return all_rag_files[-1]
+
     async def _prepare_context(self, request: ChatRequest) -> _RequestContext:
         """
         Выполняет поиск в памяти, роутинг и запуск инструментов.
@@ -1060,6 +1117,10 @@ class WorkspaceOrchestrator:
         t_start = time.monotonic()
         user_message = request.last_user_message
         current_date_str = datetime.datetime.now().strftime("%A, %d %B %Y %H:%M")
+
+        # DEBUG: логируем первые 600 символов сообщения если есть файлы
+        if request.has_files:
+            logger.info(f"[RAG-DEBUG] has_files=True, message preview:\n{user_message[:600]!r}")
 
         # Шаг 2: Поиск в долгосрочной памяти
         memory_ctx = await self._injector.get_memory_context(
@@ -1105,6 +1166,12 @@ class WorkspaceOrchestrator:
             history=router_history, # Сохраняем историю для разрешения ссылок "на ту же тему"
         )
         await self._execute_tools(ctx, decision.pure_user_query or user_message)
+
+        # Определяем файлы из RAG-контекста (если есть)
+        ctx.all_rag_files = WorkspaceOrchestrator._extract_all_rag_files(user_message)
+        ctx.target_file = WorkspaceOrchestrator._extract_target_file(user_message, ctx.all_rag_files)
+        if ctx.target_file:
+            logger.info(f"[Orchestrator] RAG target file: '{ctx.target_file}', all RAG files: {ctx.all_rag_files}")
 
         return ctx
 
@@ -1274,11 +1341,24 @@ class WorkspaceOrchestrator:
                     "4. Always respond in the user's language."
                 )
             else:
+                target_note = (
+                    f"\nFOCUS FILE: The user is asking about \"{ctx.target_file}\". "
+                    "Answer ONLY from the source block that corresponds to this file."
+                ) if ctx.target_file else ""
+                all_files_note = (
+                    f"\nFILES IN CONTEXT: {', '.join(ctx.all_rag_files)}"
+                ) if len(ctx.all_rag_files) > 1 else ""
                 parts.append(
-                    "\n\n[FILE GUIDELINES]\n"
-                    "1. You have been provided with source data or file content below. USE IT.\n"
-                    f"2. You MUST extract the exact value corresponding to TODAY'S DATE ({ctx.current_date_str}).\n"
-                    "3. CRITICAL: If the provided document/context DOES NOT contain the answer, answer seamlessly using your internal knowledge. DO NOT say 'I did not find this in the context'."
+                    "\n\n[FILE ANALYSIS GUIDELINES]\n"
+                    "The user has uploaded one or more files. Their content is injected by the RAG system as [source N] blocks in the context.\n"
+                    f"{target_note}{all_files_note}\n"
+                    "STRICT RULES:\n"
+                    "1. IDENTIFY which source/file the user's question refers to based on file name or content type.\n"
+                    "2. Answer ONLY from the relevant source. Do NOT mix data from different files.\n"
+                    "3. If the user asks about a PDF — use only PDF source blocks. If about CSV — use only CSV source blocks.\n"
+                    "4. If multiple sources exist, mention which file your answer comes from.\n"
+                    "5. If the relevant file does not contain the answer, say so explicitly. Do NOT substitute data from another file.\n"
+                    "6. Always respond in the user's language."
                 )
         elif ctx.decision.intent == IntentType.IMAGE:
             parts.append(
