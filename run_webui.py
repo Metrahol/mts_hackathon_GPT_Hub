@@ -47,9 +47,23 @@ def main():
         
     cmd = [webui_exe, "serve"]
     
-    # Устанавливаем кодировку UTF-8 для корректной работы с эмодзи на Windows
+    # Устанавливаем кодировку UTF-8
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    
+    # АВТО-СИНХРОНИЗАЦИЯ КЛЮЧЕЙ ДЛЯ OPENWEBUI
+    # Чтобы пользователю не нужно было править .env в 10 местах
+    mws_key = env.get("MWS_API_KEY")
+    mws_url = env.get("MWS_BASE_URL", "https://api.gpt.mws.ru/v1")
+    
+    if mws_key:
+        env["OPENAI_API_KEY"] = mws_key
+        env["AUDIO_STT_OPENAI_API_KEY"] = mws_key
+        env["AUDIO_STT_OPENAI_API_BASE_URL"] = mws_url
+        env["OPENAI_API_BASE_URL"] = mws_url
+        # Дополнительно для новых версий OpenWebUI
+        env["AUDIO_OPENAI_API_KEY"] = mws_key
+        env["AUDIO_OPENAI_API_BASE_URL"] = mws_url
     
     try:
         # Запускаем и пробрасываем вывод в текущую консоль

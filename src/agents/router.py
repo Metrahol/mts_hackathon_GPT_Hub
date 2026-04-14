@@ -16,31 +16,44 @@ from src.core.models import IntentType, Message, Role, RouterDecision
 from src.core.mws_client import MWSClient
 from src.core.utils import parse_json_robust
 
-# ── Системный промпт (English) ──────────────
-_ROUTER_SYSTEM_PROMPT = """You are a highly intelligent intent router for AI Workspace.
-Analyze the user's latest message and dialogue history to determine intent.
-
-## INTENT TYPES:
-- TEXT: Greetings, general chat, or APPRECIATION of previous work (thanks, cool, great, done).
-- IMAGE: Analysis of an attached image or photo.
-- FILE_ANALYSIS: Analyzing or summarizing attached documents (PDF, TXT, CSV).
-- GENERATE_IMAGE: Explicit request to draw, create, or generate a NEW image.
-- GENERATE_PRESENTATION: Explicit request to create, build, or generate a NEW presentation/slides.
+_ROUTER_SYSTEM_PROMPT = """
+## CRITICAL RULES:
+1. YOU ARE A TECHNICAL BACKEND COMPONENT.
+2. DO NOT ANSWER THE USER'S QUESTION. 
+3. DO NOT PERFORM THE USER'S TASK (e.g., do not draw diagrams, do not write code, do not summarize).
+4. OUTPUT ONLY THE JSON OBJECT. NOTHING ELSE.
+5. IF THE USER'S INSTRUCTION IS INSIDE A `[ТРАНСКРИПЦИЯ...]` BLOCK, TREAT IT AS THE PRIMARY TASK.
+6. IF YOU SOLVE THE TASK INSTEAD OF CLASSIFYING IT, THE SYSTEM WILL FAIL.
 
 ## RESPONSE FORMAT:
-You MUST return ONLY a JSON object:
+```json
 {
-  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS" | "GENERATE_IMAGE" | "GENERATE_PRESENTATION",
+  "intent": "TEXT" | "IMAGE" | "FILE_ANALYSIS" | "GENERATE_IMAGE" | "GENERATE_PRESENTATION" | "GENERATE_DOCUMENT" | "DIAGRAM",
   "confidence": 0.0-1.0,
-  "reasoning": "Briefly explain the intent detection, focusing on why it is either a NEW command or just reaction.",
+  "reasoning": "Technical explanation of intent detection.",
   "requires_tools": [],
-  "pure_user_query": "Extracted topic/prompt for generation tasks"
+  "pure_user_query": "Sanitized query for the next agent (extract the essence from transcription if needed)"
 }
+```
 
 ## DECISION RULES:
-1. **REACTION vs COMMAND**: If the user's last message is feedback ("круто", "спасибо", "done") without a NEW specific instruction, it's TEXT.
-2. **EXPLICIT TASK**: Trigger GENERATE_PRESENTATION only if the LAST message contains a direct request like "сделай", "создай", "презентация".
-3. **CONTEXT**: Use history only to resolve context (like "about that"). Never use history to repeat a previous task.
+1. **REACTION vs COMMAND**: If the user says "thanks", "great", "done", it's TEXT.
+2. **IMAGE**: Use if images are attached AND the user asks about them (even if the request is via AUDIO TRANSCRIPTION).
+3. **FILE_ANALYSIS**: Use for PDF/Doc analysis requests.
+4. **GENERATE_IMAGE**: Trigger for "draw", "create image", "paint" requests.
+5. **GENERATE_PRESENTATION**: Trigger for "make presentation", "create slides" requests.
+6. **GENERATE_DOCUMENT**: Trigger for "create document", "write to word", "make docx", "save as pdf" requests. 
+7. **CONTEXT RESOLUTION**: If the user refers to the previous topic (e.g., "on the same topic", "about it", "pro eto", "сделай то же самое"), you MUST find the actual subject in the history and put it into `pure_user_query`.
+    - Example 1: History shows user asked about "Space". User now says "make a report on the same topic".
+      Target `pure_user_query`: "detailed report about Space exploration"
+    - Example 2: History shows user asked for a "Blue theme". User now says "use the same style".
+      Target `pure_user_query`: "use blue corporate style"
+    - Example 3: User says "write more about this".
+      Target `pure_user_query`: "write more about [previous topic name]"
+    - DO NOT just leave "on the same topic" in the query if you can resolve it.
+8. DIAGRAM: Trigger for "draw diagram", "show flowchart", "visualize process", "create mindmap".
+9. **EMPTY INPUT SAFETY**: If the cleaned `user_message` is empty or very short (< 5 chars) and there is an IMAGE attached, set `intent` to "IMAGE" and `pure_user_query` to "Describe this image and analyze its content". DO NOT hallucinate based on RAG context.
+10. **LANGUAGE**: Always carry over the user's language into `pure_user_query`. If they speak Russian, use Russian.
 """
 
 
@@ -58,9 +71,16 @@ class IntentRouter:
         user_message: str,
         conversation_context: Optional[list[Message]] = None,
         current_date_str: str = "",
+        attachments_info: Optional[list[str]] = None,
     ) -> RouterDecision:
-        """Классификация намерения пользователя."""
-        messages = self._build_messages(user_message, conversation_context, current_date_str)
+        """
+        Классифицирует сообщение.
+        """
+        system_content = _ROUTER_SYSTEM_PROMPT
+        if attachments_info:
+            system_content += f"\n\n[SYSTEM NOTIFICATION]: The user HAS attached files to the LATEST message: {', '.join(attachments_info)}. Use this to select the correct intent (IMAGE, FILE_ANALYSIS, etc.)."
+        
+        messages = self._build_messages(user_message, conversation_context, current_date_str, system_content)
 
         for attempt in range(1, self._max_retries + 1):
             try:
@@ -71,7 +91,12 @@ class IntentRouter:
                     temperature=0.0,
                     max_tokens=1024,
                 )
-                logger.info(f"[Router] Raw response: {raw}")
+                # Вырезаем блок <think> из лога, если он есть, чтобы не засорять консоль пользователю
+                clean_raw = re.sub(r'<think>.*?</think>', '', raw, flags=re.DOTALL).strip()
+                if not clean_raw: # Если остался пустой ответ после удаления (или модель только "думала")
+                     clean_raw = raw
+                
+                logger.info(f"[Router] Raw response: {clean_raw}")
                 decision = self._parse_response(raw)
                 return decision
 
@@ -101,9 +126,12 @@ class IntentRouter:
         self,
         user_message: str,
         context: Optional[list[Message]],
-        current_date_str: str = "",
+        current_date_str: str,
+        system_content: str,
     ) -> list[Message]:
-        system_content = _ROUTER_SYSTEM_PROMPT
+        """
+        Сборка списка сообщений для LLM.
+        """
         # Очищаем запрос от системного шума RAG и OpenWebUI
         user_message = self._clean_query(user_message)
 
@@ -116,13 +144,13 @@ class IntentRouter:
         
         if context:
             # Очищаем историю от тяжелого технического шума (JSON, длинные списки)
-            # Это помогает роутеру не залипать на старом контексте
+            # Это помогает роутеру не залипать на старом контексте, но сохранять суть темы
             clean_context = []
-            for m in context[-4:]:
+            for m in context[-6:]: # Увеличили глубину для лучшей памяти темы
                 content = str(m.content)
-                if len(content) > 500 or "{" in content or "[" in content:
+                if len(content) > 1000 or "{" in content or "[" in content:
                     # Если это был технический ответ про презентацию
-                    short_content = content[:100] + "... [LONG CONTENT REDACTED]"
+                    short_content = content[:200] + "... [LONG CONTENT REDACTED]"
                     clean_context.append(Message(role=m.role, content=short_content))
                 else:
                     clean_context.append(m)
@@ -152,9 +180,11 @@ class IntentRouter:
         # Маппинг интента
         intent_raw = str(data.get("intent", "TEXT")).upper().strip()
         if "GENERATE_PRESENTATION" in intent_raw: intent = IntentType.GENERATE_PRESENTATION
+        elif "GENERATE_DOCUMENT" in intent_raw or "DOCUMENT" in intent_raw: intent = IntentType.GENERATE_DOCUMENT
         elif "GENERATE_IMAGE" in intent_raw: intent = IntentType.GENERATE_IMAGE
         elif "IMAGE" in intent_raw: intent = IntentType.IMAGE
         elif "FILE" in intent_raw: intent = IntentType.FILE_ANALYSIS
+        elif "DIAGRAM" in intent_raw or "FLOWCHART" in intent_raw: intent = IntentType.DIAGRAM
         else: intent = IntentType.TEXT
 
         return RouterDecision(
@@ -170,8 +200,14 @@ class IntentRouter:
         """
         Удаляет из запроса системный шум, который инжектит OpenWebUI или RAG.
         """
-        # Удаляем блоки profile/test и инъекции RAG
-        text = re.sub(r"profile\s+.*?\s+Найден \d+ источник.*?(?=\n\n|$)", "", text, flags=re.DOTALL | re.IGNORECASE)
+        # DOTALL включен, но мы останавливаемся строго после слова "источник" и конца этой строки.
+        # Таким образом, сама транскрипция, идущая ниже, ОСТАЕТСЯ нетронутой!
+        text = re.sub(
+            r"profile\s+.*?\s+Найден \d+\s+источник[^\n]*", 
+            "\n[🎤 ТРАНСКРИПЦИЯ ИЛИ ТЕКСТ ИЗ ФАЙЛА]:\n", 
+            text, 
+            flags=re.DOTALL | re.IGNORECASE
+        )
         # Удаляем системные задачи ### task:
         text = re.sub(r"### task:.*?(?=\n\n|$)", "", text, flags=re.DOTALL | re.IGNORECASE)
         # Удаляем лишние переносы строк

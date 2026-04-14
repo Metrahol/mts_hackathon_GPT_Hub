@@ -52,8 +52,12 @@ class ChromaMemoryStore:
     def count(self, user_id: str) -> int:
         """Возвращает количество фактов для конкретного пользователя."""
         try:
-            return self._collection.count(where={"user_id": user_id})
-        except:
+            # count() в ChromaDB не поддерживает фильтрацию.
+            # Используем get() с фильтром по user_id.
+            results = self._collection.get(where={"user_id": user_id}, include=[])
+            return len(results["ids"])
+        except Exception as exc:
+            logger.error(f"[ChromaStore] Ошибка при подсчете фактов: {exc}")
             return 0
 
     def add_fact(self, fact: Fact, embedding: list[float]) -> None:
@@ -109,14 +113,22 @@ class ChromaMemoryStore:
 
             for i in range(len(results["ids"][0])):
                 meta = results["metadatas"][0][i]
+                created_at_str = meta.get("created_at")
+                updated_at_str = meta.get("updated_at")
+                
+                # Парсим даты с фоллбэком на текущее время
+                now = datetime.utcnow()
+                created_at = datetime.fromisoformat(created_at_str) if created_at_str else now
+                updated_at = datetime.fromisoformat(updated_at_str) if updated_at_str else created_at
+
                 facts.append(
                     Fact(
                         id=results["ids"][0][i],
-                        user_id=str(meta["user_id"]),
+                        user_id=str(meta.get("user_id", "unknown")),
                         content=results["documents"][0][i],
                         category=str(meta.get("category", "general")),
-                        created_at=datetime.fromisoformat(str(meta["created_at"])),
-                        updated_at=datetime.fromisoformat(str(meta["updated_at"])),
+                        created_at=created_at,
+                        updated_at=updated_at,
                     )
                 )
             return facts

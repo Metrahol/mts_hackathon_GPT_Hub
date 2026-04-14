@@ -10,18 +10,20 @@ src/pipeline_router.py
 - Сохраняет текст документов (RAG) без удаления тегов.
 """
 
-import asyncio
-import base64
-import mimetypes
-import os
 import re
-import tempfile
-from typing import Any, List, Optional, AsyncIterator
-
+import base64
+import os
+import asyncio
 import aiofiles
+import logging
+import mimetypes
+import tempfile
+from typing import List, Union, Generator, Iterator, Optional, AsyncIterator, Any
+
 import aiohttp
 from pydantic import BaseModel
 import sys
+from loguru import logger
 
 def _find_project_root() -> str:
     candidates = []
@@ -39,6 +41,8 @@ _PROJECT_ROOT = _find_project_root()
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from src.core.mws_client import MWSClient
+
 
 class Pipe:
     """
@@ -54,6 +58,8 @@ class Pipe:
         AUDIO_MODEL: str = "whisper-medium"
 
     def __init__(self):
+        self.valves = self.Valves()
+        self._transcript_cache = {}  # Кэш для транскрипций: {file_hash_or_path: text}
         self.type = "manifold"
         self.id = "mws_router"
         self.name = "‎" # Используем невидимый символ (Left-to-Right Mark), чтобы убрать префикс
@@ -90,13 +96,28 @@ class Pipe:
             {"id": "glm-4.6-357b", "name": "　　👑 glm-4.6-357b"},
         ]
 
+    async def _transcribe_audio(self, url: str, path: str, model: str) -> str:
+        """Транскрибирует аудио с использованием кэша по URL."""
+        if url in self._transcript_cache:
+            logger.info(f"[Audio] Использую кэш для URL {url}")
+            return self._transcript_cache[url]
+
+        logger.info(f"[Audio] Начинаю новую транскрипцию для {url}")
+        client = MWSClient()
+        text = await client.transcribe(path, model)
+        if text:
+            self._transcript_cache[url] = text
+        return text
+
     def _extract_text(self, content: Any) -> str:
-        """Извлечение чистого текста из сообщений разных форматов."""
+        """Извлечение чистого текста из сообщений разных форматов с очисткой шума."""
         if content is None:
             return ""
+        
+        text = ""
         if isinstance(content, str):
-            return content
-        if isinstance(content, list):
+            text = content
+        elif isinstance(content, list):
             parts = []
             for item in content:
                 if isinstance(item, str):
@@ -105,26 +126,63 @@ class Pipe:
                     t = item.get("text") or item.get("content")
                     if isinstance(t, str):
                         parts.append(t)
-            return "\n".join(parts)
-        return str(content)
+            text = "\n".join(parts)
+        else:
+            text = str(content)
+            
+        # Очистка системного шума OpenWebUI и RAG-инъекций
+        # 1. Стрип профилей и найденных источников
+        text = re.sub(r"(?i)profile\s+.*?\s+Найден \d+ источник.*?(?=\n\n|$)", "", text, flags=re.DOTALL).strip()
+        # 2. Стрип общих RAG-блоков типа "Context:\n..." если они не несут смысла
+        if "Context:" in text and len(text) < 500:
+             text = re.sub(r"(?i)^Context:\s*.*", "", text, flags=re.DOTALL).strip()
+        
+        return text
 
-    async def _download_attachments(self, messages: List[dict]) -> List[dict]:
-        """Скачивает прикреплённые файлы из сообщений во временную папку."""
-        out = []
-        candidates = []
+    async def _download_attachments(self, messages: List[dict], body_files: Optional[List[dict]] = None) -> dict[str, dict]:
+        """Скачивает вложения и возвращает маппинг URL -> информация о файле."""
+        out = {}
+        unique_urls = []
+        
+        # 1. Собираем файлы из корня body (часто тут лежат новые загрузки)
+        if body_files and isinstance(body_files, list):
+            for f in body_files:
+                if isinstance(f, dict) and f.get("url"):
+                    unique_urls.append((f["url"], f.get("name", "file")))
+
+        # 2. Собираем файлы из истории сообщений
         for m in messages:
-            for a in m.get("attachments", []) or []:
-                url, name = a.get("url"), a.get("name", "file")
-                if url:
-                    candidates.append((url, name))
-        if not candidates:
+            # Массив возможных ключей, где OpenWebUI прячет файлы
+            search_sources = [
+                m.get("attachments") or [],
+                m.get("files") or [],
+                m.get("metadata", {}).get("files") or [],
+                m.get("metadata", {}).get("documents") or []
+            ]
+            
+            for src in search_sources:
+                if not isinstance(src, list): continue
+                for a in src:
+                    if not isinstance(a, dict): continue
+                    url = a.get("url") or a.get("id") # Бывает, что только ID
+                    if not url: continue
+                    
+                    # Если это ID файла без URL, достраиваем его (специфика OpenWebUI)
+                    if not url.startswith("http") and not url.startswith("data:"):
+                        url = f"/api/v1/files/{url}/content"
+                        
+                    if url not in [u for u, _ in unique_urls]:
+                        unique_urls.append((url, a.get("name", a.get("filename", "file"))))
+        
+        if not unique_urls:
             return out
+            
         async with aiohttp.ClientSession() as session:
-            tasks = [self._download_one(session, url, name) for url, name in candidates]
+            tasks = [self._download_one(session, url, name) for url, name in unique_urls]
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            for r in results:
+            for (url, _), r in zip(unique_urls, results):
                 if isinstance(r, dict):
-                    out.append(r)
+                    out[url] = r
         return out
 
     async def _download_one(self, session: aiohttp.ClientSession, url: str, name: str) -> Optional[dict]:
@@ -154,39 +212,7 @@ class Pipe:
                 pass
             return None
 
-    async def _transcribe_audio(self, file_path: str, model: str) -> Optional[str]:
-        """Отправляет аудиофайл в MWS API для перевода голоса в текст."""
-        import httpx
-        from src.config import get_settings
-        
-        settings = get_settings()
-        base_url = settings.mws_base_url.rstrip("/")
-        headers = {
-            "Authorization": f"Bearer {settings.mws_api_key}"
-            # Content-Type не указываем, httpx сам установит multipart/form-data
-        }
-        
-        try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                with open(file_path, "rb") as f:
-                    # Имя файла, объект файла, MIME-тип (указываем универсальный mpeg)
-                    files = {"file": (os.path.basename(file_path), f, "audio/mpeg")}
-                    data = {"model": model}
-                    
-                    resp = await client.post(
-                        f"{base_url}/audio/transcriptions",
-                        headers=headers,
-                        data=data,
-                        files=files
-                    )
-                    resp.raise_for_status()
-                    result = resp.json()
-                    text = result.get("text", "")
-                    print(f"[Pipeline ASR] Текст получен (длина: {len(text)}): {text[:100]}...{text[-100:] if len(text) > 100 else ''}")
-                    return text
-        except Exception as e:
-            print(f"[Pipeline ASR] Ошибка транскрибации: {e}")
-            return None
+
 
     async def pipe(
         self,
@@ -237,17 +263,22 @@ class Pipe:
             return
 
         # ── Основной пайплайн ─────────────────────────────────────
-        user_id = body.get("user", {}).get("id", "anonymous")
+        # Пытаемся достать ID пользователя из разных источников OpenWebUI
+        user_id = "anonymous"
+        if isinstance(__user__, dict) and __user__.get("id"):
+            user_id = __user__["id"]
+        elif isinstance(body.get("user"), dict) and body["user"].get("id"):
+            user_id = body["user"]["id"]
+            
         session_id = body.get("session_id", "default")
 
-        files_list = list(__files__ or [])
-        downloaded_paths = []
-
         try:
-            downloaded = await self._download_attachments(messages)
-            if downloaded:
-                files_list.extend(downloaded)
-                downloaded_paths = [f["path"] for f in downloaded]
+            user_msg = messages[-1] if messages else None
+            body_files = body.get("files", []) or []
+            
+            url_to_file = await self._download_attachments(messages, body_files=body_files)
+            logger.info(f"[Router] Total unique files found: {len(url_to_file)}")
+            downloaded_paths = [f["path"] for f in url_to_file.values()]
 
             conversation: List[Message] = []
             
@@ -258,7 +289,7 @@ class Pipe:
                 if role_str not in ("user", "assistant", "system"):
                     continue
 
-                # === ОЧИЩАЕМ ИСТОРИЮ ОТ ГИГАНТСКИХ BASE64 КАРТИНОК (Предотвращаем 400 Payload Too Large) ===
+                # === ОЧИЩАЕМ ИСТОРИЮ ОТ ГИГАНТСКИХ BASE64 КАРТИНОК ИЗ ОТВЕТОВ (Экономия токенов) ===
                 if role_str == "assistant" and isinstance(raw_content, str):
                     raw_content = re.sub(
                         r'!\[.*?\]\(data:image/[^;]+;base64,[^\)]+\)', 
@@ -266,53 +297,99 @@ class Pipe:
                         raw_content
                     )
 
-                if role_str == "user" and raw_m is user_msg:
+                # === РЕКОНСТРУКЦИЯ СООБЩЕНИЙ С ВЛОЖЕНИЯМИ ===
+                if role_str == "user":
                     content_blocks = []
-                    text_content = self._extract_text(raw_content)
+                    
+                    # 1. ОБРАБОТКА ПОСЛЕДНЕГО СООБЩЕНИЯ (АГРЕГАТОР)
+                    if raw_m is user_msg:
+                        # Собираем транскрипции
+                        audio_transcripts = []
+                        # Собираем все возможные источники файлов для последнего сообщения
+                        current_msg_files = (raw_m.get("attachments", []) or []) + (raw_m.get("files", []) or [])
+                        # Добавляем файлы из корня body, так как они относятся к текущему запросу
+                        all_current_files = current_msg_files + body_files
+                        
+                        # Убираем дубликаты по URL
+                        seen_urls = set()
+                        unique_current_files = []
+                        for f in all_current_files:
+                            if isinstance(f, dict) and f.get("url") and f["url"] not in seen_urls:
+                                seen_urls.add(f["url"])
+                                unique_current_files.append(f)
 
-                    if text_content:
-                        content_blocks.append({"type": "text", "text": text_content})
-
-                    # БЕРЕМ ОРИГИНАЛЬНЫЕ КАРТИНКИ ИЗ OPENWEBUI (БЕЗ ИСКАЖЕНИЯ MIME)
-                    if isinstance(raw_content, list):
-                        for item in raw_content:
-                            if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
-                                content_blocks.append(item)
-
-                    # ДОБАВЛЯЕМ ЗАГРУЖЕННЫЕ ФАЙЛЫ (Изображения и Аудио)
-                    for f in files_list:
-                        f_path = f.get("path")
-                        if not f_path:
-                            continue
+                        for a in unique_current_files:
+                            url = a.get("url")
+                            f = url_to_file.get(url)
+                            if not f: continue
                             
-                        f_mime = f.get("mime") or f.get("content_type") or ""
-                        f_name = f.get("name") or f.get("filename") or "file"
+                            f_path = f["path"]
+                            f_name = f.get("name") or "file"
+                            if f.get("mime", "").startswith("audio/") or f_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
+                                # ТРАНСКРИБАЦИЯ
+                                yield f"🎧 *Слушаю и расшифровываю '{f_name}'...*\n\n"
+                                transcript = await self._transcribe_audio(url, f_path, self.valves.AUDIO_MODEL)
+                                
+                                if transcript:
+                                    audio_transcripts.append(f"[ТРАНСКРИПЦИЯ АУДИО '{f_name}']: {transcript}")
+                                else:
+                                    audio_transcripts.append(f"[ОШИБКА: Не удалось распознать '{f_name}']")
 
-                        # Обработка изображений
-                        if f_mime.startswith("image/"):
-                            async with aiofiles.open(f_path, "rb") as fp:
-                                file_bytes = await fp.read()
-                            b64 = base64.b64encode(file_bytes).decode()
-                            content_blocks.append({
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{f_mime};base64,{b64}"}
-                            })
-
-                        # Обработка аудио
-                        elif f_mime.startswith("audio/") or f_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
-                            yield f"🎧 *Слушаю и расшифровываю '{f_name}'...*\n\n"
-                            transcript = await self._transcribe_audio(f_path, self.valves.AUDIO_MODEL)
+                        # Собираем основной текст
+                        original_text = self._extract_text(raw_content)
+                        
+                        # Объединяем весь текст в ОДИН блок для нейронки
+                        full_text_parts = []
+                        if audio_transcripts:
+                            full_text_parts.append("\n\n".join(audio_transcripts))
+                        if original_text:
+                            full_text_parts.append(original_text)
                             
-                            if transcript:
-                                text_injection = f"\n\n[ТРАНСКРИПЦИЯ АУДИОФАЙЛА '{f_name}']:\n{transcript}\n"
-                                content_blocks.append({"type": "text", "text": text_injection})
-                            else:
-                                content_blocks.append({"type": "text", "text": f"\n\n[ОШИБКА: Не удалось распознать аудиофайл '{f_name}']\n"})
+                        # Если вообще нет текста (только картинка), добавляем дефолтную инструкцию, чтобы роутер не галлюцинировал
+                        if not full_text_parts:
+                            full_text_parts.append("Look at the attachments and analyze them.")
 
-                    if len(content_blocks) == 1 and content_blocks[0]["type"] == "text":
-                        conversation.append(Message(role=Role.USER, content=text_content))
-                    elif content_blocks:
+                        content_blocks.append({"type": "text", "text": "\n\n".join(full_text_parts)})
+
+                        # Собираем КАРТИНКИ
+                        # Из контента
+                        if isinstance(raw_content, list):
+                            for item in raw_content:
+                                if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
+                                    content_blocks.append(item)
+                        
+                        # Из вложений (если еще не добавлены)
+                        for a in unique_current_files:
+                            url = a.get("url")
+                            if any(isinstance(b, dict) and b.get("image_url", {}).get("url") == url for b in content_blocks):
+                                continue
+                            f = url_to_file.get(url)
+                            if f and f.get("mime", "").startswith("image/"):
+                                yield f"🖼️ *Обрабатываю изображение '{f.get('name')}'...*\n\n"
+                                async with aiofiles.open(f["path"], "rb") as fp:
+                                    file_bytes = await fp.read()
+                                b64 = base64.b64encode(file_bytes).decode()
+                                content_blocks.append({
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{f['mime']};base64,{b64}"}
+                                })
+                    
+                    else:
+                        # 2. ОБРАБОТКА ИСТОРИИ (Упрощенно, чтобы не перекачивать лишнее)
+                        text_content = self._extract_text(raw_content)
+                        if text_content:
+                            content_blocks.append({"type": "text", "text": text_content})
+                        
+                        # Если в истории были картинки — сохраняем их как image_url для контекста Vision
+                        if isinstance(raw_content, list):
+                            for item in raw_content:
+                                if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
+                                    content_blocks.append(item)
+
+                    if content_blocks:
                         conversation.append(Message(role=Role.USER, content=content_blocks))
+                    else:
+                        conversation.append(Message(role=Role.USER, content="System: Empty message detected"))
 
                 else:
                     conversation.append(Message(role=Role(role_str), content=raw_content))
