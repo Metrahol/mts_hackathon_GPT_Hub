@@ -16,9 +16,8 @@ build/
 venv/
 env/
 
-# Environment / secrets
-# Hackathon mode: the root .env is intentionally versioned in this private repo
-# to support one-command docker startup with a temporary key.
+# Environment / secrets — никогда не коммитим реальные ключи
+.env
 .env.*
 !.env.example
 *.secret_key
