@@ -57,6 +57,7 @@ _ROUTER_SYSTEM_PROMPT = """
 11. **WEB_SEARCH**: Use when the answer clearly requires up-to-date internet data (current prices, news, events, weather).
 12. **DEEP_RESEARCH**: Use only for explicit research/analysis requests that should gather multiple sources and synthesize them.
 13. **WEB_PARSE**: If a URL is present, this is usually detected automatically in fast-path. Do not hallucinate around it.
+14. **GENERATE_DOCUMENT**: Trigger ONLY for explicit commands to create a Word document, DOCX, official report, or text file. DO NOT USE THIS FOR WRITING PROGRAMMING CODE! If the user says "write Python code", use TEXT.
 """
 
 
